@@ -51,6 +51,7 @@ from numba_cuda_mlir._whole_function_planners import (
     _REQUIRED_DYNAMIC_SHARED_MEMORY_KEY,
     _RequireLaunchConfig,
     _planner_registry,
+    _typed_planner_registry,
 )
 from numba_cuda_mlir._launch_config import (
     _LAUNCH_CONFIG_TRACKER_OPTION,
@@ -3256,10 +3257,10 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         # Launch-specialized compiles use an in-memory cache because the
         # generic in-memory and on-disk cache keys do not include launch metadata.
         if disk_cache_eligible:
-            with _planner_registry._lock:
-                if not _planner_registry._planners:
+            with _planner_registry._lock, _typed_planner_registry._lock:
+                if _planner_registry.all_cache_safe and _typed_planner_registry.all_cache_safe:
                     cres = self._cache.load_overload(sig, mlir_target.target_context)
-                    if not _planner_registry._planners:
+                    if _planner_registry.all_cache_safe and _typed_planner_registry.all_cache_safe:
                         if cres is not None and cres.metadata.get("cubin") is not None:
                             self._cache_hits[argtypes] += 1
                             wrapped = CompileResult(cres)
@@ -3371,8 +3372,8 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
 
         # Save to disk cache
         if disk_cache_eligible:
-            with _planner_registry._lock:
-                if not _planner_registry._planners:
+            with _planner_registry._lock, _typed_planner_registry._lock:
+                if _planner_registry.all_cache_safe and _typed_planner_registry.all_cache_safe:
                     self._cache.save_overload(sig, result)
 
         return _result(wrapped)
@@ -3421,10 +3422,10 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         # Publish cache hits atomically with respect to planner registration.
         mlir_target.ensure_initialized()
         if output is None:
-            with _planner_registry._lock:
-                if not _planner_registry._planners:
+            with _planner_registry._lock, _typed_planner_registry._lock:
+                if _planner_registry.all_cache_safe and _typed_planner_registry.all_cache_safe:
                     cres = self._cache.load_overload(sig, mlir_target.target_context)
-                    if not _planner_registry._planners:
+                    if _planner_registry.all_cache_safe and _typed_planner_registry.all_cache_safe:
                         if cres is not None and (
                             self.targetoptions.get("device", False)
                             or cres.metadata.get("cubin") is not None
@@ -3469,8 +3470,8 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         if output is None and (
             self.targetoptions.get("device", False) or cres.metadata.get("cubin") is not None
         ):
-            with _planner_registry._lock:
-                if not _planner_registry._planners:
+            with _planner_registry._lock, _typed_planner_registry._lock:
+                if _planner_registry.all_cache_safe and _typed_planner_registry.all_cache_safe:
                     self._cache.save_overload(sig, cres)
 
         # Wrap in CompileResult for compatibility attributes
