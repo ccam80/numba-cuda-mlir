@@ -3587,10 +3587,14 @@ extern "C" __global__ void
             trace("index=%s", index)
             loadOp = memref.load(memref=slot, indices=[index])
             trace("loadOp=%s", loadOp)
-            return loadOp
+        else:
+            trace("Loading %s from LLVM stack slot", type(var_type).__name__)
+            loadOp = llvm.load(res=self.get_mlir_type(var_type), addr=slot)
 
-        trace("Loading %s from LLVM stack slot", type(var_type).__name__)
-        return llvm.load(res=self.get_mlir_type(var_type), addr=slot)
+        # Reverse the conversion _store_stack_slot applies.
+        if self.get_storage_type(var_type) == self.get_mlir_type(var_type):
+            return self.from_storage(var_type, loadOp)
+        return loadOp
 
     def _load_var(self, var: numba_ir.Var) -> Any:
         """
@@ -3725,7 +3729,11 @@ extern "C" __global__ void
             # BaseTuple multi-assign uses per-element stack slots.
             if isinstance(var_type, types.UniTuple) and not isinstance(slot, tuple):
                 assert isinstance(value, (tuple, list))
+                dtype = var_type.dtype
+                converts = self.get_storage_type(dtype) == self.get_mlir_type(dtype)
                 for i, elem in enumerate(value):
+                    if converts:
+                        elem = self.as_storage(dtype, elem)
                     memref.store(value=elem, memref=slot, indices=[index_of(i)])
                 return
 

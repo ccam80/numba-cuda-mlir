@@ -71,6 +71,23 @@ def test_multiply_assigned_unituple_uses_value_type_slots():
     _assert_memref_slot(_compiled_mlir(kernel), "memref<2xi1>")
 
 
+def test_multiply_assigned_unituple_converts_elements_to_slot_type():
+    @cuda.jit
+    def kernel(inp, out):
+        pair = (1, 2)
+        if inp[0] > 0:
+            pair = (inp[1], inp[2])
+        out[0] = pair[0] + pair[1]
+
+    out = np.zeros(1, dtype=np.int64)
+    for inp, expected in (
+        (np.array([0, 5, 7], dtype=np.int32), 3),
+        (np.array([1, 5, 7], dtype=np.int32), 12),
+    ):
+        kernel[1, 1](inp, out)
+        assert out[0] == expected
+
+
 def test_multiply_assigned_heterogeneous_tuple_uses_value_type_slots():
     @cuda.jit
     def kernel(inp, bool_out, int_out):
@@ -120,3 +137,23 @@ def test_multiply_assigned_optional_uses_value_type_llvm_slot():
     mlir = _compiled_mlir(kernel)
     _assert_llvm_slot(mlir, "!llvm.struct<(i32, i1)>")
     assert "!llvm.struct<(i32, i8)>" not in mlir
+
+
+def test_multiply_assigned_range_iterates_assigned_range():
+    @cuda.jit
+    def kernel(inp, out):
+        values = range(inp[0])
+        if inp[1] > 0:
+            values = range(inp[2], inp[3])
+        total = 0
+        for value in values:
+            total += value
+        out[0] = total
+
+    out = np.zeros(1, dtype=np.int64)
+    for inp, expected in (
+        (np.array([4, 0, 5, 8], dtype=np.int64), sum(range(4))),
+        (np.array([4, 1, 5, 8], dtype=np.int64), sum(range(5, 8))),
+    ):
+        kernel[1, 1](inp, out)
+        assert out[0] == expected
