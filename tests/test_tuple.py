@@ -7,6 +7,64 @@ import numpy as np
 import pytest
 
 
+def test_tuple_equality_in_kernel():
+    @cuda.jit
+    def kernel(out):
+        left = (np.int64(1), np.int32(2))
+        right = (np.int64(1), np.int32(2))
+        out[0] = 1 if left == right else 0
+
+    out = np.zeros(1, dtype=np.uint64)
+    kernel[1, 1](out)
+    assert out[0] == 1
+
+
+@pytest.mark.parametrize(
+    "left, right",
+    [
+        ((1, 2), (1, 2)),
+        ((1, 2), (9, 2)),
+        ((1, 2), (1, 9)),
+        ((np.int64(1), np.int32(2)), (np.int32(1), np.int64(2))),
+        ((1, 2.5), (1.0, 2.5)),
+        ((1, 2.5), (1.0, 3.5)),
+        ((True, False), (1, 0)),
+        ((float("nan"),), (float("nan"),)),
+        ((), ()),
+        ((), (1,)),
+        ((1,), ()),
+        ((1, 2), (1, 2, 3)),
+        (((1, 2.5), ()), ((1, 2.5), ())),
+        (((1, 2.5), ()), ((1, 3.5), ())),
+        (((1,), 2), ((1, 3), 2)),
+    ],
+)
+def test_tuple_equality_arguments(left, right):
+    @cuda.jit
+    def kernel(out, left, right):
+        out[0] = left == right
+        out[1] = left != right
+
+    out = np.zeros(2, dtype=np.bool_)
+    kernel[1, 1](out, left, right)
+    np.testing.assert_array_equal(out, (left == right, left != right))
+
+
+def test_namedtuple_equality():
+    Point = namedtuple("Point", ("x", "y"))
+
+    @cuda.jit
+    def kernel(out, left, right):
+        out[0] = left == right
+        out[1] = left != right
+
+    out = np.zeros(2, dtype=np.bool_)
+    left = Point(1, 2.5)
+    for right in (Point(1, 2.5), Point(2, 2.5), (1, 2.5)):
+        kernel[1, 1](out, left, right)
+        np.testing.assert_array_equal(out, (left == right, left != right))
+
+
 def test_compile_time_tuple_slice():
     @cuda.jit
     def kernel(out):
@@ -310,6 +368,79 @@ def test_hetero_tuple_multi_assign_from_inlined_device_function():
 
     kernel[1, 1](out, False)
     np.testing.assert_array_equal(out.copy_to_host(), [14, 2, 1])
+
+
+def test_dynamic_index_tuple_of_tuples():
+    """Runtime indexing into a tuple of tuples (e.g. coefficient rows)."""
+    rows = ((1.0, 2.0), (3.0, 4.0), (5.0, 6.0))
+
+    @cuda.jit
+    def kernel(out):
+        for i in range(len(rows)):
+            row = rows[i]
+            out[i] = row[0] + row[1]
+
+    out = np.zeros(3, dtype=np.float64)
+    kernel[1, 1](out)
+    np.testing.assert_allclose(out, [3.0, 7.0, 11.0])
+
+
+def test_dynamic_index_tuple_of_hetero_tuples():
+    rows = ((1, 2.5), (3, 4.5))
+
+    @cuda.jit
+    def kernel(out):
+        for i in range(len(rows)):
+            row = rows[i]
+            out[i] = row[0] + row[1]
+
+    out = np.zeros(2, dtype=np.float64)
+    kernel[1, 1](out)
+    np.testing.assert_allclose(out, [3.5, 7.5])
+
+
+def test_dynamic_index_deeply_nested_tuple():
+    nested = (((1.0, 2.0), (3.0, 4.0)), ((5.0, 6.0), (7.0, 8.0)))
+
+    @cuda.jit
+    def kernel(out):
+        for i in range(len(nested)):
+            block = nested[i]
+            out[i] = block[0][0] + block[1][1]
+
+    out = np.zeros(2, dtype=np.float64)
+    kernel[1, 1](out)
+    np.testing.assert_allclose(out, [5.0, 13.0])
+
+
+def test_dynamic_index_scalar_tuple_still_works():
+    values = (10.0, 20.0, 30.0)
+
+    @cuda.jit
+    def kernel(out):
+        for i in range(len(values)):
+            out[i] = values[i]
+
+    out = np.zeros(3, dtype=np.float64)
+    kernel[1, 1](out)
+    np.testing.assert_allclose(out, [10.0, 20.0, 30.0])
+
+
+def test_dynamic_index_tuple_of_empty_tuples_bounds_check():
+    """Out-of-range indexing raises even when the selected elements
+    are empty tuples, which emit no leaf switches."""
+    empties = ((), ())
+
+    @cuda.jit(debug=True, opt=False)
+    def kernel(idx_arr, out):
+        row = empties[idx_arr[0]]
+        out[0] = len(row)
+
+    out = cuda.to_device(np.zeros(1, dtype=np.int32))
+    kernel[1, 1](cuda.to_device(np.array([1], dtype=np.int64)), out)
+    assert out.copy_to_host()[0] == 0
+    with pytest.raises(IndexError):
+        kernel[1, 1](cuda.to_device(np.array([5], dtype=np.int64)), out)
 
 
 if __name__ == "__main__":

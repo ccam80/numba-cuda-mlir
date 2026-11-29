@@ -10,6 +10,7 @@ import functools
 import sys
 import inspect
 import os.path
+import threading
 from collections import namedtuple
 from collections.abc import Sequence
 from types import MethodType, FunctionType, MappingProxyType
@@ -17,6 +18,7 @@ from types import MethodType, FunctionType, MappingProxyType
 from numba_cuda_mlir import numba_cuda
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.numba_cuda.core.errors import (
+    ArgumentBindingError,
     TypingError,
     InternalError,
 )
@@ -193,7 +195,18 @@ def signature(return_type, *args, **kws):
     return Signature(return_type, args, recvr=recvr)
 
 
-def fold_arguments(pysig, args, kws, normal_handler, default_handler, stararg_handler):
+def fold_arguments(
+    pysig,
+    args,
+    kws,
+    normal_handler,
+    default_handler,
+    stararg_handler,
+    starkwarg_handler=None,
+    *,
+    name=None,
+    loc=None,
+):
     """
     Given the signature *pysig*, explicit *args* and *kws*, resolve
     omitted arguments and keyword arguments. A tuple of positional
@@ -202,39 +215,30 @@ def fold_arguments(pysig, args, kws, normal_handler, default_handler, stararg_ha
     - normal_handler(index, param, value) is called for normal arguments
     - default_handler(index, param, default) is called for omitted arguments
     - stararg_handler(index, param, values) is called for a "*args" argument
+    - starkwarg_handler(index, param, values) is called for a "**kwargs"
+      argument, with the name-to-value dict of the keywords it collects
+    If the arguments do not bind, an ArgumentBindingError is raised; given the
+    callee's *name*, its message is Python's, and *loc* is the call's location.
     """
     if isinstance(kws, Sequence):
         # Normalize dict kws
         kws = dict(kws)
 
-    # deal with kwonly args
-    params = pysig.parameters
-    kwonly = []
-    for name, p in params.items():
-        if p.kind == p.KEYWORD_ONLY:
-            kwonly.append(name)
-
-    if kwonly:
-        bind_args = args[: -len(kwonly)]
-    else:
-        bind_args = args
-    bind_kws = kws.copy()
-    if kwonly:
-        for idx, n in enumerate(kwonly):
-            bind_kws[n] = args[len(kwonly) + idx]
-
     # now bind
     try:
-        ba = pysig.bind(*bind_args, **bind_kws)
+        ba = pysig.bind(*args, **kws)
     except TypeError as e:
         # The binding attempt can raise if the args don't match up, this needs
         # to be converted to a TypingError so that e.g. partial type inference
-        # doesn't just halt.
-        msg = (
-            f"Cannot bind 'args={bind_args} kws={bind_kws}' to "
-            f"signature '{pysig}' due to \"{type(e).__name__}: {e}\"."
-        )
-        raise TypingError(msg)
+        # doesn't just halt. It stays a TypeError, as in Python.
+        if name is None:
+            msg = (
+                f"Cannot bind 'args={args} kws={kws}' to "
+                f"signature '{pysig}' due to \"{type(e).__name__}: {e}\"."
+            )
+        else:
+            msg = f"{name}() {e}"
+        raise ArgumentBindingError(msg, loc=loc)
     for i, param in enumerate(pysig.parameters.values()):
         name = param.name
         default = param.default
@@ -254,6 +258,14 @@ def fold_arguments(pysig, args, kws, normal_handler, default_handler, stararg_ha
             out = stararg_handler(i, param, argval)
 
             ba.arguments[name] = out
+        elif param.kind == param.VAR_KEYWORD:
+            if starkwarg_handler is None:
+                raise TypingError(
+                    f"The use of VAR_KEYWORD (e.g. **kwargs) is unsupported here. "
+                    f"(offending argument name is '{param}')"
+                )
+            # Like a stararg, an omitted "**kwargs" is simply empty.
+            ba.arguments[name] = starkwarg_handler(i, param, ba.arguments.get(name, {}))
         elif name in ba.arguments:
             # Non-stararg, present
             ba.arguments[name] = normal_handler(i, param, ba.arguments[name])
@@ -530,6 +542,237 @@ class _EmptyImplementationEntry(InternalError):
         )
 
 
+@functools.lru_cache(maxsize=None)
+def _recording_flags_class(cls):
+    """Subclass of *cls* whose option reads are recorded and whose writes raise."""
+
+    def _quiet(meth):
+        # __eq__/__hash__ read every option; recording those would widen every key.
+        def wrapper(self, *a, **k):
+            prev = self._rec_on
+            self._rec_on = False
+            try:
+                return meth(self, *a, **k)
+            finally:
+                self._rec_on = prev
+
+        return wrapper
+
+    def __init__(self, copy_from=None):
+        # copy() must keep recording into the same set.
+        inherited = getattr(copy_from, "_seen", None)
+        self._seen = set() if inherited is None else inherited
+        self._rec_on = getattr(copy_from, "_rec_on", False)
+        cls.__init__(self, copy_from)
+
+    sub = type(
+        "Recording" + cls.__name__,
+        (cls,),
+        {"__slots__": ("_seen", "_rec_on"), "__init__": __init__},
+    )
+
+    def _read_only(name):
+        def blocked(self, *a, **k):
+            raise TypingError(
+                f"compiler option {name!r} is read-only during type inference; "
+                "an overload implementation function cannot change it"
+            )
+
+        return blocked
+
+    # The metaclass installs plain properties at class creation; override them after.
+    for name in cls.options:
+        parent = getattr(cls, name)
+
+        def getter(self, _name=name, _parent=parent):
+            if self._rec_on:
+                self._seen.add(_name)
+            return _parent.fget(self)
+
+        setattr(sub, name, property(getter, _read_only(name), _read_only(name)))
+
+    def discard(self, name):
+        _read_only(name)(self)
+
+    # is_set() reads _values directly and bypasses the getters; its answer is set-ness,
+    # not the value, so it is recorded as a distinct kind of read.
+    def is_set(self, name):
+        if self._rec_on:
+            self._seen.add(("is_set", name))
+        return cls.is_set(self, name)
+
+    sub.discard = discard
+    sub.is_set = is_set
+    sub.__eq__ = _quiet(cls.__eq__)
+    sub.__hash__ = _quiet(cls.__hash__)
+    return sub
+
+
+def _run_recording_flag_reads(func, args, kws):
+    """Call *func* with recording flags on the ConfigStack; return ``(result, names read)``."""
+    stack = targetconfig.ConfigStack()
+    real = stack.top()
+    proxy = _recording_flags_class(type(real))(copy_from=real)
+    proxy._rec_on = True
+    try:
+        with stack.enter(proxy):
+            result = func(*args, **kws)
+    finally:
+        proxy._rec_on = False
+    return result, frozenset(proxy._seen)
+
+
+def _read_flag(flags, read):
+    """What *read* -- an option name, or ``("is_set", name)`` -- yields on *flags*."""
+    # repr(): some option values (e.g. nvvm_options) are unhashable.
+    if isinstance(read, tuple):
+        return repr(flags.is_set(read[1]))
+    return repr(getattr(flags, read, None))
+
+
+def _record_flag_reads(flags, reads):
+    """The ``(read, repr(result))`` pairs of *reads* on *flags*, as a hashable key."""
+    return tuple(sorted(((read, _read_flag(flags, read)) for read in reads), key=str))
+
+
+def _flags_match_reads(flags, reads):
+    """Whether every recorded ``(read, repr(result))`` pair in *reads* holds on *flags*."""
+    return all(_read_flag(flags, read) == value for read, value in reads)
+
+
+def _spread_bundle(collected):
+    """The types a ``*args`` parameter contributes, however they arrived.
+
+    Typing folds a bundle into one ``StarArg`` tuple while a call site supplies
+    its elements individually.  Only the folded form carries the ``StarArg``
+    marker, so a genuine trailing tuple argument is never mistaken for a
+    bundle the way a plain ``BaseTuple`` check would mistake it.
+    """
+    spread = []
+    for arg_type in collected:
+        if isinstance(arg_type, (types.StarArgTuple, types.StarArgUniTuple)):
+            spread.extend(arg_type.types)
+        else:
+            spread.append(arg_type)
+    return spread
+
+
+_STAR_BUNDLES = (
+    types.StarArgTuple,
+    types.StarArgUniTuple,
+    types.StarKwargTuple,
+    types.StarKwargUniTuple,
+)
+
+
+def strip_star_args(numba_type):
+    """The same tuple type without any ``*args`` or ``**kwargs`` bundle marker.
+
+    ``StarArgTuple``/``StarArgUniTuple`` (and their ``**kwargs`` counterparts
+    ``StarKwargTuple``/``StarKwargUniTuple``) record that a call site folded
+    these types into one parameter.  That is true of the parameter and false of a
+    value: an implementation returning ``args`` hands back an ordinary tuple,
+    and the marker riding along makes whoever receives it mistake it for a
+    bundle of their own and splice its elements in.  Strip it wherever a
+    bundle becomes a value, so only a freshly folded parameter carries it.
+
+    Recurse into nested tuples too: indexing a returned tuple can expose an
+    inner bundle as an argument to another call.
+    """
+    if not isinstance(numba_type, types.BaseTuple):
+        return numba_type
+    element_types = tuple(strip_star_args(t) for t in numba_type.types)
+    if element_types == numba_type.types and not isinstance(numba_type, _STAR_BUNDLES):
+        return numba_type
+    return types.BaseTuple.from_types(
+        element_types, pyclass=getattr(numba_type, "instance_class", None)
+    )
+
+
+def canonical_call_key(impl_func, arg_types, kw_types):
+    """Argument types laid out in the order *impl_func* declares its parameters.
+
+    Binding puts every supplied type in the slot the callee declared for it, so
+    the result does not depend on how the call spelled them: keywords in any
+    order, an omitted default, and a ``*args`` bundle whether it arrives
+    collected or spread all produce the same tuple.  Omitted defaults become
+    ``types.Omitted`` and a bundle is spread inline, which is the form a call
+    site supplies them in.
+
+    Returns ``None`` when the arguments do not fit the declared parameters -- a
+    caller comparing against a cache entry should read that as "not this one"
+    rather than an error, since a mismatched arity is exactly what it is looking
+    to rule out.
+    """
+    try:
+        pysig = utils.pysignature(impl_func)
+        ba = pysig.bind(*arg_types, **kw_types)
+    except (TypeError, ValueError):
+        return None
+
+    key = []
+    for name, param in pysig.parameters.items():
+        if param.kind is param.VAR_KEYWORD:
+            # The names go in alongside the types: the bundle's fields are
+            # named, so keywords with the same types under other names are
+            # another bundle, and so another entry.
+            collected = ba.arguments.get(name, {})
+            key.append(tuple(collected))
+            key.extend(collected.values())
+        elif name not in ba.arguments:
+            # Unsupplied, so the callee will use its default.  Recording the
+            # default itself keeps two calls that differ in what they omitted
+            # from collapsing onto one key.
+            key.append(types.Omitted(param.default))
+        elif param.kind is param.VAR_POSITIONAL:
+            key.extend(_spread_bundle(ba.arguments[name]))
+        else:
+            key.append(ba.arguments[name])
+    return tuple(key)
+
+
+def _select_overload_dispatcher(templates, entry_matches, cur_flags):
+    """Pick the cached overload Dispatcher for *cur_flags* from *templates*.
+
+    Scans every ``_impl_cache`` entry that *entry_matches* accepts, which is
+    called as ``entry_matches(py_func, args, kws)`` with the entry's own
+    implementation function and the positional and keyword types it was cached
+    under: exact flag match first, then flags agreeing on every option the body
+    read, then the first argument match.
+    """
+    observed = fallback = None
+    for temp_cls in templates:
+        if not hasattr(temp_cls, "_impl_cache"):
+            continue
+        result_cache = getattr(temp_cls, "_overload_result_cache", {})
+        overload_func = getattr(temp_cls, "_overload_func", None)
+        for cache_key, cache_value in temp_cls._impl_cache.items():
+            if cache_value is None or len(cache_key) != 4:
+                continue
+            _, args, kws, entry_flags = cache_key
+            args = tuple(args)
+            disp, _ = cache_value
+            if not hasattr(disp, "py_func"):
+                continue
+            if not entry_matches(disp.py_func, args, dict(kws)):
+                continue
+            if cur_flags is None or entry_flags == cur_flags:
+                return disp
+            # An entry resolved with no flags on the stack is only ever a fallback.
+            if observed is None and entry_flags is not None:
+                for reads in tuple(result_cache.get((overload_func, args, kws), ())):
+                    if (
+                        reads
+                        and _flags_match_reads(entry_flags, reads)
+                        and _flags_match_reads(cur_flags, reads)
+                    ):
+                        observed = disp
+                        break
+            if fallback is None:
+                fallback = disp
+    return observed if observed is not None else fallback
+
+
 class _OverloadFunctionTemplate(AbstractTemplate):
     """
     A base class of templates for overload functions.
@@ -551,34 +794,43 @@ class _OverloadFunctionTemplate(AbstractTemplate):
         # Things that are invalid:
         # 5. Use of *args in the typing signature that is not replicated
         #    in the implementing signature
-        # 6. Use of **kwargs
+        # 6. Use of **kwargs in only one of the typing and implementation
+        #    signatures
 
         def get_args_kwargs(sig):
             kws = []
             args = []
             pos_arg = None
+            kw_arg = None
             for x in sig.parameters.values():
-                if x.default == utils.pyParameter.empty:
+                if x.kind == utils.pyParameter.VAR_KEYWORD:
+                    kw_arg = x
+                elif x.default == utils.pyParameter.empty:
                     args.append(x)
                     if x.kind == utils.pyParameter.VAR_POSITIONAL:
                         pos_arg = x
-                    elif x.kind == utils.pyParameter.VAR_KEYWORD:
-                        msg = (
-                            "The use of VAR_KEYWORD (e.g. **kwargs) is "
-                            "unsupported. (offending argument name is '%s')"
-                        )
-                        raise InternalError(msg % x)
                 else:
                     kws.append(x)
-            return args, kws, pos_arg
+            return args, kws, pos_arg, kw_arg
 
-        ty_args, ty_kws, ty_pos = get_args_kwargs(typing_sig)
-        im_args, im_kws, im_pos = get_args_kwargs(impl_sig)
+        ty_args, ty_kws, ty_pos, ty_kw = get_args_kwargs(typing_sig)
+        im_args, im_kws, im_pos, im_kw = get_args_kwargs(impl_sig)
 
         sig_fmt = "Typing signature:         %s\nImplementation signature: %s"
         sig_str = sig_fmt % (typing_sig, impl_sig)
 
         err_prefix = "Typing and implementation arguments differ in "
+
+        if (ty_kw is None) != (im_kw is None) or (ty_kw and ty_kw.name != im_kw.name):
+            # case 6. described above
+            offending = ty_kw if im_kw is None else im_kw
+            msg = (
+                "The use of VAR_KEYWORD (e.g. **kwargs) is unsupported unless "
+                "it appears by the same name in both the typing and the "
+                "implementing function signature. (offending argument name is "
+                "'%s')\n%s"
+            ) % (offending, sig_str)
+            raise InternalError(msg)
 
         a = ty_args
         b = im_args
@@ -729,7 +981,10 @@ class _OverloadFunctionTemplate(AbstractTemplate):
             if sig is None:  # can't resolve for this target
                 return None
             self._compiled_overloads[sig.args] = disp_type.get_overload(sig)
-        return sig
+        # Keyed on sig.args, which the return type does not take part in, so
+        # the registrations above stay addressable by the same key.
+        return_type = strip_star_args(sig.return_type)
+        return sig if return_type == sig.return_type else sig.replace(return_type=return_type)
 
     def _get_impl(self, args, kws):
         """Get implementation given the argument types.
@@ -754,6 +1009,27 @@ class _OverloadFunctionTemplate(AbstractTemplate):
         from numba_cuda_mlir.descriptor import mlir_jit
 
         return mlir_jit
+
+    def _call_overload_func(self, args, kws):
+        """Run the overload body, memoized on the option values it was observed to read.
+
+        Each entry records the ``(option, repr)`` pairs its run read; a lookup reuses
+        the first entry the active flags agree with.  Without flags on the stack
+        nothing can be observed, so nothing is cached.
+        """
+        flags = targetconfig.ConfigStack.top_or_none()
+        if flags is None:
+            return self._overload_func(*args, **kws)
+
+        base = self._overload_func, tuple(args), tuple(kws.items())
+        entries = self._overload_result_cache.setdefault(base, {})
+        for reads, result in tuple(entries.items()):
+            if _flags_match_reads(flags, reads):
+                return result
+
+        result, names = _run_recording_flag_reads(self._overload_func, args, kws)
+        entries[_record_flag_reads(flags, names)] = result
+        return result
 
     def _build_impl(self, cache_key, args, kws):
         """Build and cache the implementation.
@@ -792,7 +1068,7 @@ class _OverloadFunctionTemplate(AbstractTemplate):
             # problems
             raise TypingError(str(e)) from e
         else:
-            ovf_result = self._overload_func(*args, **kws)
+            ovf_result = self._call_overload_func(args, kws)
 
         if ovf_result is None:
             # No implementation => fail typing
@@ -908,6 +1184,7 @@ def make_overload_template(
         key=func,
         _overload_func=staticmethod(overload_func),
         _impl_cache={},
+        _overload_result_cache={},
         _compiled_overloads={},
         _jit_options=jit_options,
         _strict=strict,
@@ -1016,8 +1293,8 @@ class _TemplateTargetHelperMixin:
         # =====================================================================
 
         # Pick a registry in which to install intrinsics
-        registries = iter(tgtctx._registries)
-        reg = next(registries)
+        with tgtctx._registry_lock:
+            reg = next(iter(tgtctx._registries))
         proxy = _TargetRegistryProxy(reg, tgtctx)
         _TemplateTargetHelperMixin._cached_target_registry_proxy = proxy
         return proxy
@@ -1042,6 +1319,7 @@ class _IntrinsicTemplate(_TemplateTargetHelperMixin, AbstractTemplate):
         if result is None:
             return
         [sig, imp] = result
+        self.context.check_intrinsic_codegen(self.key, sig, imp)
         pysig = utils.pysignature(self._definition_func)
         # omit context argument from user function
         parameters = list(pysig.parameters.values())[1:]
@@ -1335,15 +1613,19 @@ class Registry:
         self.attributes = []
         self.globals = []
         self._version = 0
+        self._lock = threading.RLock()
+
+    def _append(self, name, item):
+        with self._lock:
+            getattr(self, name).append(item)
+            self._version += 1
 
     def register(self, item):
-        self.functions.append(item)
-        self._version += 1
+        self._append("functions", item)
         return item
 
     def register_attr(self, item):
-        self.attributes.append(item)
-        self._version += 1
+        self._append("attributes", item)
         return item
 
     def register_global(self, val=None, typ=None, **kwargs):
@@ -1360,8 +1642,7 @@ class Registry:
             # register_global(val, typ)
             assert val is not None
             assert not kwargs
-            self.globals.append((val, typ))
-            self._version += 1
+            self._append("globals", (val, typ))
         else:
 
             def decorate(cls, typing_key):
@@ -1372,8 +1653,7 @@ class Registry:
                     typ = types.Function(Template)
                 else:
                     raise TypeError("cannot infer type for global value %r")
-                self.globals.append((val, typ))
-                self._version += 1
+                self._append("globals", (val, typ))
                 return cls
 
             # register_global(val, typing_key=None)(<template class>)
@@ -1412,13 +1692,25 @@ class BaseRegistryLoader:
     """
 
     def __init__(self, registry):
-        self._registrations = dict(
-            (name, utils.stream_list(getattr(registry, name))) for name in self.registry_items
-        )
+        self._registry = registry
+        self._positions = dict.fromkeys(self.registry_items, 0)
 
     def new_registrations(self, name):
-        for item in next(self._registrations[name]):
+        def snapshot():
+            registrations = getattr(self._registry, name)
+            start = self._positions[name]
+            stop = len(registrations)
+            return registrations[start:stop], stop
+
+        lock = getattr(self._registry, "_lock", None)
+        if lock is None:
+            items, stop = snapshot()
+        else:
+            with lock:
+                items, stop = snapshot()
+        for item in items:
             yield item
+        self._positions[name] = stop
 
 
 class RegistryLoader(BaseRegistryLoader):
