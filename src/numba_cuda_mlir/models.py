@@ -15,7 +15,7 @@ from numba_cuda_mlir._mlir.ir import (
     F64Type,
     ComplexType,
 )
-from numba_cuda_mlir._mlir.dialects import llvm
+from numba_cuda_mlir._mlir.dialects import arith, llvm
 from numba_cuda_mlir._mlir.extras import types as T
 from numba_cuda_mlir import types
 from numba_cuda_mlir.numba_cuda.datamodel.models import PrimitiveModel, DataModel
@@ -174,6 +174,9 @@ class StructModel(DataModel):
     def get_return_type(self):
         return self.get_data_type()
 
+    def get_stack_slot_type(self):
+        return llvm.StructType.get_literal([model.get_stack_slot_type() for model in self._models])
+
     def _as(self, methname, builder, value, out_type):
         out = llvm.UndefOp(out_type).result
         for i, model in enumerate(self._models):
@@ -182,10 +185,10 @@ class StructModel(DataModel):
             out = llvm.insertvalue(out, converted, [i])
         return out
 
-    def _from(self, methname, builder, value):
+    def _from(self, methname, builder, value, in_type):
         out = llvm.UndefOp(self.get_value_type()).result
         for i, model in enumerate(self._models):
-            field = llvm.extractvalue(model.get_data_type(), value, [i])
+            field = llvm.extractvalue(in_type.body[i], value, [i])
             converted = getattr(model, methname)(builder, field)
             out = llvm.insertvalue(out, converted, [i])
         return out
@@ -200,13 +203,19 @@ class StructModel(DataModel):
         return self.as_data(builder, value)
 
     def from_data(self, builder, value):
-        return self._from("from_data", builder, value)
+        return self._from("from_data", builder, value, self.get_data_type())
 
     def from_argument(self, builder, value):
         return self.from_data(builder, value)
 
     def from_return(self, builder, value):
         return self.from_data(builder, value)
+
+    def as_stack_slot(self, builder, value):
+        return self._as("as_stack_slot", builder, value, self.get_stack_slot_type())
+
+    def from_stack_slot(self, builder, value):
+        return self._from("from_stack_slot", builder, value, self.get_stack_slot_type())
 
     def get_field_position(self, field):
         try:
@@ -345,6 +354,15 @@ class TupleModel(PrimitiveModel):
     def from_return(self, builder, value):
         return self.from_data(builder, value)
 
+    def get_stack_slot_type(self):
+        return tuple(model.get_stack_slot_type() for model in self._models)
+
+    def as_stack_slot(self, builder, value):
+        return tuple(model.as_stack_slot(builder, v) for model, v in zip(self._models, value))
+
+    def from_stack_slot(self, builder, value):
+        return tuple(model.from_stack_slot(builder, v) for model, v in zip(self._models, value))
+
 
 @register_model(types.CPointer)
 @register_model(types.RawPointer)
@@ -476,6 +494,15 @@ class UniTupleModel(PrimitiveModel):
     def from_return(self, builder, value):
         return self.from_data(builder, value)
 
+    def get_stack_slot_type(self):
+        return (self._elem_model.get_stack_slot_type(),) * self.fe_type.count
+
+    def as_stack_slot(self, builder, value):
+        return tuple(self._elem_model.as_stack_slot(builder, v) for v in value)
+
+    def from_stack_slot(self, builder, value):
+        return tuple(self._elem_model.from_stack_slot(builder, v) for v in value)
+
 
 @register_model(types.Optional)
 class OptionalModel(StructModel):
@@ -527,6 +554,10 @@ class ArrayModel(PrimitiveModel):
 class BooleanModel(StoragePrimitiveModel):
     def __init__(self, dmm, fe_type):
         super().__init__(dmm, fe_type, IntegerType.get_signless(1), IntegerType.get_signless(8))
+
+    def from_stack_slot(self, builder, value):
+        # Only as_stack_slot writes a boolean slot, and it stores 0 or 1.
+        return arith.trunci(out=self.get_value_type(), in_=value)
 
 
 from numba_cuda_mlir.type_defs.vector_types import VectorType

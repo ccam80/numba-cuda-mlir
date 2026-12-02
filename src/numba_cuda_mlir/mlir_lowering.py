@@ -769,7 +769,7 @@ extern "C" __global__ void
                 for elem_type in self._tuple_element_types(var_type)
             )
 
-        mlir_type = self.get_mlir_type(var_type)
+        mlir_type = self.get_stack_slot_type(var_type)
         if not _is_valid_memref_element_type(mlir_type):
             return self.alloca(mlir_type, count=1)
 
@@ -784,7 +784,7 @@ extern "C" __global__ void
                 if isinstance(var_type, types.NoneType):
                     continue
                 if isinstance(var_type, types.UniTuple):
-                    elem_mlir_type = self.get_mlir_type(var_type.dtype)
+                    elem_mlir_type = self.get_stack_slot_type(var_type.dtype)
                     memref_type = ir.MemRefType.get(
                         shape=[var_type.count], element_type=elem_mlir_type
                     )
@@ -795,7 +795,7 @@ extern "C" __global__ void
                 if isinstance(var_type, types.BaseTuple):
                     self.varmap[var_name] = self._allocate_stack_slot_for_type(var_type)
                     continue
-                mlir_type = self.get_mlir_type(var_type)
+                mlir_type = self.get_stack_slot_type(var_type)
 
                 if not _is_valid_memref_element_type(mlir_type):
                     self.varmap[var_name] = self.alloca(mlir_type, count=1)
@@ -3587,10 +3587,11 @@ extern "C" __global__ void
             trace("index=%s", index)
             loadOp = memref.load(memref=slot, indices=[index])
             trace("loadOp=%s", loadOp)
-            return loadOp
+            return self.from_stack_slot(var_type, loadOp)
 
         trace("Loading %s from LLVM stack slot", type(var_type).__name__)
-        return llvm.load(res=self.get_mlir_type(var_type), addr=slot)
+        stored = llvm.load(res=self.get_stack_slot_type(var_type), addr=slot)
+        return self.from_stack_slot(var_type, stored)
 
     def _load_var(self, var: numba_ir.Var) -> Any:
         """
@@ -3615,7 +3616,10 @@ extern "C" __global__ void
             # BaseTuple multi-assign uses per-element stack slots.
             if isinstance(var_type, types.UniTuple) and not isinstance(slot, tuple):
                 return tuple(
-                    memref.load(memref=slot, indices=[index_of(i)]) for i in range(var_type.count)
+                    self.from_stack_slot(
+                        var_type.dtype, memref.load(memref=slot, indices=[index_of(i)])
+                    )
+                    for i in range(var_type.count)
                 )
 
             return self._load_stack_slot(var_type, slot)
@@ -3688,16 +3692,24 @@ extern "C" __global__ void
 
         if self.nrt.type_has_nrt_meminfo(var_type) and isinstance(value, ir.Value):
             if isinstance(slot.type, MemRefType):
-                old = memref.load(memref=slot, indices=[index_of(0)])
+                old = self.from_stack_slot(
+                    var_type, memref.load(memref=slot, indices=[index_of(0)])
+                )
             else:
-                old = llvm.load(res=self.get_mlir_type(var_type), addr=slot)
+                old_stored = llvm.load(res=self.get_stack_slot_type(var_type), addr=slot)
+                old = self.from_stack_slot(var_type, old_stored)
             self.decref(var_type, old)
 
+        stored_value = (
+            self.as_stack_slot(var_type, value)
+            if isinstance(value, (ir.Value, RangeObject))
+            else value
+        )
         if isinstance(slot.type, MemRefType):
-            memref.store(value=value, memref=slot, indices=[index_of(0)])
+            memref.store(value=stored_value, memref=slot, indices=[index_of(0)])
         else:
             trace("Storing %s to LLVM stack slot", type(var_type).__name__)
-            llvm.store(value=value, addr=slot)
+            llvm.store(value=stored_value, addr=slot)
 
     def store_var(self, var, value):
         """
@@ -3722,7 +3734,8 @@ extern "C" __global__ void
             if isinstance(var_type, types.UniTuple) and not isinstance(slot, tuple):
                 assert isinstance(value, (tuple, list))
                 for i, elem in enumerate(value):
-                    memref.store(value=elem, memref=slot, indices=[index_of(i)])
+                    stored = self.as_stack_slot(var_type.dtype, elem)
+                    memref.store(value=stored, memref=slot, indices=[index_of(i)])
                 return
 
             self._store_stack_slot(var_type, slot, value)
@@ -3806,6 +3819,15 @@ extern "C" __global__ void
 
     def from_storage(self, ty, value):
         return self._lookup_model(ty).from_data(self, value)
+
+    def get_stack_slot_type(self, ty):
+        return self._lookup_model(ty).get_stack_slot_type()
+
+    def as_stack_slot(self, ty, value):
+        return self._lookup_model(ty).as_stack_slot(self, value)
+
+    def from_stack_slot(self, ty, value):
+        return self._lookup_model(ty).from_stack_slot(self, value)
 
     def as_argument(self, ty, value):
         return self._lookup_model(ty).as_argument(self, value)

@@ -12,21 +12,28 @@ def _compiled_mlir(kernel):
     return next(iter(kernel.inspect_mlir().values()))
 
 
-def _assert_memref_slot(mlir, slot_type):
-    escaped_type = re.escape(slot_type)
-    assert re.search(rf"memref\.alloca\(\) : {escaped_type}", mlir)
-    assert re.search(rf"memref\.store .* : {escaped_type}", mlir)
-    assert re.search(rf"memref\.load .* : {escaped_type}", mlir)
+def _compiled_ptx(kernel):
+    return next(iter(kernel.inspect_asm().values()))
 
 
-def _assert_llvm_slot(mlir, slot_type):
-    escaped_type = re.escape(slot_type)
-    assert re.search(rf"llvm\.alloca .* x {escaped_type}", mlir)
-    assert re.search(rf"llvm\.store .* : {escaped_type}, !llvm\.ptr", mlir)
-    assert re.search(rf"llvm\.load .* -> {escaped_type}", mlir)
+def _truncated_slot_loads(mlir):
+    """Return the stack slot loads and loaded fields that the kernel truncates to i1."""
+    slots = set(re.findall(r"(%\w+) = (?:memref|llvm)\.alloca", mlir))
+    loads = {
+        result
+        for result, slot in re.findall(r"(%\w+) = (?:memref|llvm)\.load (%\w+)", mlir)
+        if slot in slots
+    }
+    fields = {
+        result
+        for result, aggregate in re.findall(r"(%\w+) = llvm\.extractvalue (%\w+)\[", mlir)
+        if aggregate in loads
+    }
+    truncated = set(re.findall(r"arith\.trunci (%\w+) : \w+ to i1", mlir))
+    return truncated & (loads | fields)
 
 
-def test_multiply_assigned_boolean_uses_value_type_slot():
+def test_multiply_assigned_boolean_loads_through_slot_conversion():
     @cuda.jit
     def kernel(inp, out):
         flag = inp[0] > 0
@@ -44,12 +51,10 @@ def test_multiply_assigned_boolean_uses_value_type_slot():
         kernel[1, 1](inp, out)
         assert out[0] == expected
 
-    mlir = _compiled_mlir(kernel)
-    _assert_memref_slot(mlir, "memref<1xi1>")
-    assert "memref<?xi8" in mlir
+    assert _truncated_slot_loads(_compiled_mlir(kernel))
 
 
-def test_multiply_assigned_unituple_uses_value_type_slots():
+def test_multiply_assigned_unituple_loads_through_slot_conversion():
     @cuda.jit
     def kernel(inp, out):
         flags = (inp[0] > 0, inp[1] > 0)
@@ -68,10 +73,10 @@ def test_multiply_assigned_unituple_uses_value_type_slots():
         kernel[1, 1](inp, out)
         np.testing.assert_array_equal(out, expected)
 
-    _assert_memref_slot(_compiled_mlir(kernel), "memref<2xi1>")
+    assert len(_truncated_slot_loads(_compiled_mlir(kernel))) >= 2
 
 
-def test_multiply_assigned_heterogeneous_tuple_uses_value_type_slots():
+def test_multiply_assigned_heterogeneous_tuple_loads_through_slot_conversion():
     @cuda.jit
     def kernel(inp, bool_out, int_out):
         pair = (inp[0] > 0, inp[1])
@@ -91,12 +96,10 @@ def test_multiply_assigned_heterogeneous_tuple_uses_value_type_slots():
         kernel[1, 1](inp, bool_out, int_out)
         assert (bool_out[0], int_out[0]) == expected
 
-    mlir = _compiled_mlir(kernel)
-    _assert_memref_slot(mlir, "memref<1xi1>")
-    _assert_memref_slot(mlir, "memref<1xi32>")
+    assert _truncated_slot_loads(_compiled_mlir(kernel))
 
 
-def test_multiply_assigned_optional_uses_value_type_llvm_slot():
+def test_multiply_assigned_optional_loads_through_slot_conversion():
     @cuda.jit
     def kernel(inp, out):
         value = inp[0]
@@ -117,6 +120,56 @@ def test_multiply_assigned_optional_uses_value_type_llvm_slot():
         kernel[1, 1](inp, out)
         assert out[0] == expected
 
-    mlir = _compiled_mlir(kernel)
-    _assert_llvm_slot(mlir, "!llvm.struct<(i32, i1)>")
-    assert "!llvm.struct<(i32, i8)>" not in mlir
+    assert _truncated_slot_loads(_compiled_mlir(kernel))
+
+
+def test_loop_carried_boolean_local_stays_in_a_predicate_register():
+    @cuda.jit
+    def kernel(dts, out, n):
+        t = np.float32(0.0)
+        t64 = 0.0
+        finished = False
+        truncated = False
+        i = 0
+        while not finished:
+            dt_raw = dts[i % n]
+            if truncated:
+                t64 = t64 + np.float64(dt_raw)
+            remaining = np.float32(50.0) - t
+            dt_eff = dt_raw
+            truncated = False
+            if dt_raw > remaining:
+                dt_eff = remaining
+                truncated = dt_raw > np.float32(2.0) * remaining
+            t += dt_eff
+            i += 1
+            finished = finished or t >= np.float32(50.0) or i > 1000
+        out[0] = t + np.float32(t64)
+
+    out = np.zeros(1, dtype=np.float32)
+    kernel[1, 1](np.full(4, 7.0, dtype=np.float32), out, 4)
+    assert out[0] == 50.0
+
+    assert re.search(r"\bmov\.pred\b", _compiled_ptx(kernel))
+
+
+def test_boolean_array_reads_every_nonzero_byte_as_true():
+    @cuda.jit
+    def kernel(flags, direct, via_local):
+        i = cuda.grid(1)
+        if i < flags.size:
+            direct[i] = 1 if flags[i] else 0
+            flag = False
+            if i >= 0:
+                flag = flags[i]
+            via_local[i] = 1 if flag else 0
+
+    flags = np.arange(4, dtype=np.uint8).view(np.bool_)
+    direct = np.full(flags.size, -1, dtype=np.int32)
+    via_local = np.full(flags.size, -1, dtype=np.int32)
+    kernel[1, flags.size](flags, direct, via_local)
+
+    expected = (flags.view(np.uint8) != 0).astype(np.int32)
+    np.testing.assert_array_equal(direct, expected)
+    np.testing.assert_array_equal(via_local, expected)
+    assert _truncated_slot_loads(_compiled_mlir(kernel))

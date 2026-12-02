@@ -50,6 +50,10 @@ class DataModel:
 
     - return: representation used for return argument.
 
+    - stack slot: representation used for a local variable held in a stack
+    slot.  A model uses its data representation here unless it overrides
+    the stack slot methods.
+
     Throughput the compiler pipeline, a LLVM value is usually passed around
     in the "value" representation.  All "as_" prefix function converts from
     "value" representation.  All "from_" prefix function converts to the
@@ -103,6 +107,18 @@ class DataModel:
 
     def from_return(self, builder, value):
         raise NotImplementedError(self)
+
+    def get_stack_slot_type(self):
+        """Return the type of a stack slot that holds a local variable."""
+        return self.get_data_type()
+
+    def as_stack_slot(self, builder, value):
+        """Convert a value to the form stored in its stack slot."""
+        return self.as_data(builder, value)
+
+    def from_stack_slot(self, builder, value):
+        """Convert a value loaded from a stack slot to its value form."""
+        return self.from_data(builder, value)
 
     def load_from_data_pointer(self, builder, ptr, align=None):
         """
