@@ -50,10 +50,15 @@ from numba_cuda_mlir.numba_cuda.core.untyped_passes import (
 from numba_cuda_mlir.numbair_transforms import (
     NumbaCudaMlirLiteralUnroll,
     NumbaCudaMlirInlineInlinables,
+    PostInlineWholeFunctionPlanners,
 )
 
 import numba_cuda_mlir.mlir_lowering as lowering
 import numba_cuda_mlir.mlir_optimization as opt
+from numba_cuda_mlir._launch_config import (
+    _LAUNCH_CONFIG_TRACKER_METADATA_KEY,
+    _LAUNCH_CONFIG_TRACKER_OPTION,
+)
 from numba_cuda_mlir.decorators import mlir_jit
 from numba_cuda_mlir.ast_transforms import apply_ast_transforms
 from numba_cuda_mlir.errors import (
@@ -142,6 +147,9 @@ class MLIRBackend(LoweringPass):
     def __init__(self):
         LoweringPass.__init__(self)
 
+    def create_lowerer(self, state, fndesc):
+        return lowering.GPULower(state.targetctx, fndesc, state.func_ir, metadata=state.metadata)
+
     def run_pass(self, state):
         """
         Back-end: Packages lowering output in a compile result
@@ -180,7 +188,7 @@ class MLIRBackend(LoweringPass):
 
         library = MLIRLibrary(code)
 
-        lower = lowering.MLIRLower(targetctx, fndesc, func_ir, metadata=metadata)
+        lower = self.create_lowerer(state, fndesc)
 
         try:
             with targetctx.push_code_library(library):
@@ -188,7 +196,9 @@ class MLIRBackend(LoweringPass):
                 lower.verify_mlir_module()
         except UserFacingInternalCompilerError:
             raise
-        except (NotImplementedError, InternalCompilerError) as exc:
+        except (NotImplementedError, errors.UnsupportedError):
+            handle_lowering_error(lower, func_ir)
+        except InternalCompilerError as exc:
             if os.environ.get("NUMBA_CUDA_MLIR_ICE_FULL_TB", "0").strip() == "1":
                 raise exc
             handle_lowering_error(lower, func_ir)
@@ -207,7 +217,11 @@ class MLIRBackend(LoweringPass):
         return True
 
 
-def get_compiler_class(targetoptions: Dict[str, Any]):
+def get_compiler_class(
+    targetoptions: Dict[str, Any],
+    launch_config_tracker=None,
+    backend_pass=MLIRBackend,
+):
     class MLIRCompiler(CompilerBase):
         def define_pipelines(self):
             dpb = DefaultPassBuilder
@@ -223,6 +237,12 @@ def get_compiler_class(targetoptions: Dict[str, Any]):
                     modified_passes.append((NumbaCudaMlirLiteralUnroll, desc))
                 elif impl is InlineInlinables:
                     modified_passes.append((NumbaCudaMlirInlineInlinables, desc))
+                    modified_passes.append(
+                        (
+                            PostInlineWholeFunctionPlanners,
+                            "post-inline whole-function extension planners",
+                        )
+                    )
                 else:
                     modified_passes.append((impl, desc))
             pm.passes.extend(modified_passes)
@@ -255,7 +275,7 @@ def get_compiler_class(targetoptions: Dict[str, Any]):
             pm.add_pass(AnnotateTypes, "annotate types")
 
             # Lowering to MLIR
-            pm.add_pass(MLIRBackend, "Run MLIR backend")
+            pm.add_pass(backend_pass, "Run MLIR backend")
 
             pm.finalize()
             return pm
@@ -285,6 +305,8 @@ def get_compiler_class(targetoptions: Dict[str, Any]):
             super().__init__(typingctx, targetctx, library, args, return_type, flags, locals)
             # Attach options early so all passes can see them via state.metadata
             self.state.metadata["targetoptions"] = targetoptions
+            if launch_config_tracker is not None:
+                self.state.metadata[_LAUNCH_CONFIG_TRACKER_METADATA_KEY] = launch_config_tracker
 
     return MLIRCompiler
 
@@ -295,6 +317,7 @@ def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any]):
     from numba_cuda_mlir.tools import resolve_gpu_target
 
     register_lowering()
+    launch_config_tracker = targetoptions.pop(_LAUNCH_CONFIG_TRACKER_OPTION, None)
     gpu_target = resolve_gpu_target(targetoptions)
     targetoptions["chip"] = gpu_target["chip"]
 
@@ -360,14 +383,35 @@ def compile_mlir(pyfunc, return_type, args, targetoptions: Dict[str, Any]):
             return_type=return_type,
             flags=flags,
             locals={},
-            pipeline_class=get_compiler_class(targetoptions),
+            pipeline_class=get_compiler_class(targetoptions, launch_config_tracker),
         )
 
+    cres.metadata.pop(_LAUNCH_CONFIG_TRACKER_METADATA_KEY, None)
     cres.metadata["targetoptions"] = targetoptions
     cres.metadata["gpu_target"] = gpu_target
     cres.metadata["transformed_source"] = transformed_source
 
     return cres
+
+
+def _check_argument_count(pyfunc, sig, args):
+    """Refuse a call whose arguments cannot fit *sig*.
+
+    The argument types below are built by walking the declared parameters and
+    indexing the supplied arguments, so without this check a surplus argument
+    is never visited -- the call succeeds and the data is silently dropped --
+    and a missing one indexes off the end as a bare ``IndexError``.
+
+    Ask the signature rather than counting parameter kinds here.  The bound is
+    not equality -- defaults make a shorter call legal and ``*args`` removes
+    the upper bound -- and ``bind`` already knows all of that, including which
+    parameter went unfilled.
+    """
+    try:
+        sig.bind(*args)
+    except TypeError as exc:
+        name = getattr(pyfunc, "__name__", "<kernel>")
+        raise TypeError(f"{name}() {exc} ({len(args)} given)") from None
 
 
 @global_compiler_lock
@@ -413,6 +457,7 @@ def mlir_compiler_entry(
     abi_info = abi_info or dict()
     default_values = list(pyfunc.__defaults__) if pyfunc.__defaults__ else []
     sig = inspect.signature(pyfunc)
+    _check_argument_count(pyfunc, sig, func_args)
 
     # construct a list of remaining arguments of default values
     func_args_remained = default_values[
@@ -434,6 +479,15 @@ def mlir_compiler_entry(
             argtypes.append(types.StarArgTuple.from_types(vararg_types))
             break
 
+        override_argtype = (
+            override_argtypes[i]
+            if override_argtypes is not None and i < len(override_argtypes)
+            else None
+        )
+        if isinstance(override_argtype, types.Literal):
+            argtypes.append(override_argtype)
+            continue
+
         annotation = param.annotation
 
         # If there's a Numba type annotation, use it directly
@@ -446,14 +500,14 @@ def mlir_compiler_entry(
                     argtypes.append(to_numba_type(annotation))
                 except (TypeError, NotImplementedError):
                     # Use override type if provided, otherwise infer from arg
-                    if override_argtypes is not None and i < len(override_argtypes):
-                        argtypes.append(override_argtypes[i])
+                    if override_argtype is not None:
+                        argtypes.append(override_argtype)
                     else:
                         argtypes.append(typeof(func_args_extended[i], Purpose.argument))
             else:
                 # Use override type if provided, otherwise infer from arg
-                if override_argtypes is not None and i < len(override_argtypes):
-                    argtypes.append(override_argtypes[i])
+                if override_argtype is not None:
+                    argtypes.append(override_argtype)
                 else:
                     argtypes.append(typeof(func_args_extended[i], Purpose.argument))
 

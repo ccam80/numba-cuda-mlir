@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-from typing import Any, Callable, TypeVar, TypeVarTuple, Unpack, ParamSpec
+from typing import Any, Callable, ParamSpec, TypeVar, TypeVarTuple, Unpack
 from numba_cuda_mlir.numba_cuda.core import ir
 
 # Prototype for intrinsic code generation functions

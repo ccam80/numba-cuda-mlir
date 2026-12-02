@@ -3,10 +3,11 @@
 
 import numpy as np
 from enum import IntEnum
+from types import SimpleNamespace
 
 import pytest
 from numba_cuda_mlir import cuda
-from numba_cuda_mlir import types, compiler, testing
+from numba_cuda_mlir import types, compiler, mlir_optimization, testing
 from numba_cuda_mlir.numba_cuda.types.ext_types import bfloat16
 from numba_cuda_mlir.numba_cuda.np import numpy_support
 
@@ -20,6 +21,19 @@ def k_local_var(out, a, b):
     out[0] = c
 
 
+def k_reassigned_local(out, a, b):
+    c = a + b
+    c = c + 1
+    out[0] = c
+
+
+def k_loop_accumulator(out, n):
+    total = 0
+    for i in range(n):
+        total = total + i
+    out[0] = total
+
+
 def k_bool_kernel(out, flag):
     if flag:
         out[0] = 1
@@ -30,6 +44,20 @@ def k_bool_kernel(out, flag):
 def k_array_2d(a):
     i = cuda.threadIdx.x
     a[0, i] = a[0, i] + 1.0
+
+
+def k_shape_local(a, out):
+    n = a.shape[0]
+    i = cuda.grid(1)
+    if i < n:
+        out[i] = a[i] + n
+
+
+def k_size_local(a, out):
+    n = a.size
+    i = cuda.grid(1)
+    if i < n:
+        out[i] = a[i] + n
 
 
 def test_mlir_emission_kind_full():
@@ -167,8 +195,14 @@ def test_mlir_di_local_variable_locals():
     )
 
 
-def test_mlir_dbg_value_ops():
-    """debug=True emits llvm.intr.dbg.value for local variables."""
+def test_mlir_non_boolean_scalar_avoids_dbg_value():
+    """Only booleans may use dbg.value; every other scalar gets a stack slot.
+
+    dbg.value lowers to a range-limited location, so a variable described that
+    way is invisible before its defining instruction -- including at the kernel
+    entry breakpoint.  Booleans keep dbg.value to dodge an NVVM crash; see
+    ``test_mlir_dbg_value_bool_arg``.
+    """
     mlir = compiler.compile_mlir(
         k_local_var,
         types.void(types.int32[:], types.int32, types.int32),
@@ -177,7 +211,7 @@ def test_mlir_dbg_value_ops():
     )
     testing.filecheck(
         """
-        CHECK: llvm.intr.dbg.value
+        CHECK-NOT: llvm.intr.dbg.value
         """,
         mlir,
     )
@@ -211,6 +245,103 @@ def test_mlir_dbg_value_bool_arg():
         """
         CHECK: #[[FLAG_VAR:di_local_variable[0-9]*]] = #llvm.di_local_variable<{{.*}}name = "flag"
         CHECK: llvm.intr.dbg.value #[[FLAG_VAR]] = %{{.*}} : i1
+        """,
+        mlir,
+    )
+
+
+def test_mlir_scalar_arg_slot_is_volatile():
+    """A scalar arg's debug slot takes a volatile store, like an aggregate's.
+
+    A non-volatile slot can be promoted back into a register, which leaves the
+    variable with a range-limited location that does not cover the kernel entry
+    breakpoint, and the debugger then reports it as ``<optimized out>``.
+    """
+    mlir = compiler.compile_mlir(
+        k_scalar_add,
+        types.void(types.int32[:], types.int32, types.int32),
+        debug=True,
+        opt=False,
+    )
+    testing.filecheck(
+        """
+        CHECK: %[[SLOT:[0-9]+]] = llvm.alloca %{{.*}} x i32
+        CHECK: llvm.store volatile %arg1, %[[SLOT]]
+        CHECK: llvm.intr.dbg.declare #[[VAR:di_local_variable[0-9]*]] = %[[SLOT]]
+        """,
+        mlir,
+    )
+
+
+def test_mlir_scalar_local_is_declared_not_valued():
+    """The local ``c`` is described by dbg.declare on a slot, not by dbg.value.
+
+    ``dbg.value`` describes a value at a point, so NVVM lowers it to a
+    range-limited ``.debug_loc`` entry that does not cover the kernel entry
+    breakpoint.  ``dbg.declare`` on a slot gives one frame offset valid for the
+    whole scope.  Tied to the variable's own name so the check cannot be
+    satisfied by the array argument's slot.
+    """
+    mlir = compiler.compile_mlir(
+        k_local_var,
+        types.void(types.int32[:], types.int32, types.int32),
+        debug=True,
+        opt=False,
+    )
+    testing.filecheck(
+        """
+        CHECK: #[[C_VAR:di_local_variable[0-9]*]] = #llvm.di_local_variable<{{.*}}name = "c"
+        CHECK: llvm.intr.dbg.declare #[[C_VAR]] = %{{[0-9]+}}
+        """,
+        mlir,
+    )
+
+
+def test_mlir_reassigned_scalar_keeps_one_slot():
+    """Reassigning a local stores into its declared slot, not a second one.
+
+    Numba's SSA renaming gives ``c`` and ``c.1``, which both resolve to the one
+    DILocalVariable named ``c``.  dbg.declare carries no PC range, so a second
+    declare for the same variable at a different address is not an update -- a
+    consumer keeps one location and the debugger then reports whichever slot it
+    kept, which is stale after the reassignment.
+    """
+    mlir = compiler.compile_mlir(
+        k_reassigned_local,
+        types.void(types.int32[:], types.int32, types.int32),
+        debug=True,
+        opt=False,
+    )
+    testing.filecheck(
+        """
+        CHECK: #[[C_VAR:di_local_variable[0-9]*]] = #llvm.di_local_variable<{{.*}}name = "c"
+        CHECK: llvm.intr.dbg.declare #[[C_VAR]] = %[[SLOT:[0-9]+]]
+        CHECK: llvm.store volatile %{{[0-9]+}}, %[[SLOT]]
+        CHECK-NOT: llvm.intr.dbg.declare #[[C_VAR]]
+        """,
+        mlir,
+    )
+
+
+def test_mlir_loop_accumulator_keeps_one_slot():
+    """An accumulator assigned once per iteration still gets a single declare.
+
+    The loop body is the common case for repeated assignment: ``total`` has
+    four SSA versions here, and one declare each would leave the debugger
+    reading the pre-loop value for the whole kernel.
+    """
+    mlir = compiler.compile_mlir(
+        k_loop_accumulator,
+        types.void(types.int64[:], types.int32),
+        debug=True,
+        opt=False,
+    )
+    testing.filecheck(
+        """
+        CHECK: #[[T_VAR:di_local_variable[0-9]*]] = #llvm.di_local_variable<{{.*}}name = "total"
+        CHECK: llvm.intr.dbg.declare #[[T_VAR]] = %[[SLOT:[0-9]+]]
+        CHECK: llvm.store volatile %{{[0-9a-z_]+}}, %[[SLOT]]
+        CHECK-NOT: llvm.intr.dbg.declare #[[T_VAR]]
         """,
         mlir,
     )
@@ -348,7 +479,8 @@ def test_mlir_bfloat16_type():
     )
 
 
-def k_complex_add(a, b):
+def d_complex_add(a, b):
+    # A device function that returns a value.
     c = a + b
     return c
 
@@ -356,10 +488,11 @@ def k_complex_add(a, b):
 def test_mlir_fusedloc_tags_complex():
     """Complex vars are tagged for deferred dbg.declare emission."""
     mlir = compiler.compile_mlir(
-        k_complex_add,
+        d_complex_add,
         (types.complex64, types.complex64),
         debug=True,
         opt=False,
+        device=True,
     )
     testing.filecheck(
         """
@@ -374,11 +507,12 @@ def test_mlir_fusedloc_tags_complex():
 def test_mlir_deferred_dbg_declare_complex():
     """Deferred pass emits dbg.declare and complex DI type."""
     optimized_mlir = compiler.compile_mlir(
-        k_complex_add,
+        d_complex_add,
         (types.complex128, types.complex128),
         optimized=True,
         debug=True,
         opt=False,
+        device=True,
     )
     testing.filecheck(
         """
@@ -777,7 +911,7 @@ def test_mlir_poly_scalar_var_runtime_debug():
 
 
 def test_mlir_di_bitwise_result_int32():
-    """Bitwise AND/OR/XOR on int32 operands must appear as int32 in DWARF (nvbug5936795)."""
+    """Bitwise AND/OR/XOR on int32 operands must appear as int32 in DWARF."""
 
     def k(out, a, b):
         result_and = a & b
@@ -801,4 +935,184 @@ def test_mlir_di_bitwise_result_int32():
         CHECK: di_local_variable<{{.*}}name = "result_xor"{{.*}}type = #[[INT32]]
         """,
         mlir,
+    )
+
+
+@pytest.mark.skipif(not cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize(
+    "int_arg, expected_name, size_bits, encoding",
+    [
+        (np.int8, "int8", 8, "DW_ATE_signed"),
+        (np.int16, "int16", 16, "DW_ATE_signed"),
+        (np.int32, "int32", 32, "DW_ATE_signed"),
+        (np.int64, "int64", 64, "DW_ATE_signed"),
+        (np.uint8, "uint8", 8, "DW_ATE_unsigned"),
+        (np.uint16, "uint16", 16, "DW_ATE_unsigned"),
+        (np.uint32, "uint32", 32, "DW_ATE_unsigned"),
+        (np.uint64, "uint64", 64, "DW_ATE_unsigned"),
+    ],
+)
+def test_mlir_scalar_int_arg_type(int_arg, expected_name, size_bits, encoding):
+    """A numpy integer scalar arg keeps its width on the lazy JIT path."""
+
+    @cuda.jit(debug=True, opt=False)
+    def k(out, x):
+        out[0] = x
+
+    out = np.zeros(1, dtype=np.int64)
+    # Signature-less launch: the scalar's type is inferred from the value.
+    k[1, 1](out, int_arg(42))
+
+    (sig,) = k.overloads
+    mlir = k.inspect_mlir(sig)
+    testing.filecheck(
+        f"""
+        CHECK: di_basic_type<tag = DW_TAG_base_type, name = "{expected_name}"
+        CHECK-SAME: sizeInBits = {size_bits}
+        CHECK-SAME: encoding = {encoding}
+        """,
+        mlir,
+    )
+
+
+@pytest.mark.parametrize("fn", [k_shape_local, k_size_local], ids=["shape", "size"])
+def test_llvm_ir_index_local_is_i64(fn):
+    """A local holding an array extent is described by an i64, not an index.
+
+    memref.dim yields index type, needs to cast to the DI variable's own integer width.
+    The cast is checked through the variable's stack slot, which is what carries
+    its debug location.
+    """
+    kernel = cuda.jit(debug=True, opt=False)(fn)
+    sig = (types.float32[:], types.float32[:])
+    kernel.compile(types.void(*sig))
+    llvm_ir = kernel.inspect_llvm(sig)
+
+    testing.filecheck(
+        """
+        CHECK: %[[SLOT:[0-9]+]] = alloca i64
+        CHECK: store volatile i64 %{{[0-9]+}}, {{.*}}%[[SLOT]],
+        CHECK: dbg{{[._]}}declare({{(metadata )?}}{{.*}}%[[SLOT]], {{(metadata )?}}![[N_VAR:[0-9]+]]
+        CHECK: ![[N_VAR]] = !DILocalVariable(name: "n",
+        """,
+        llvm_ir,
+    )
+
+
+def test_llvm_ir_array_arg_is_parameter_of_descriptor_type():
+    """An array arg is described by its full descriptor type in the LLVM IR."""
+
+    @cuda.jit(debug=True, opt=False)
+    def k(input_arr, output_arr):
+        idx = cuda.grid(1)
+        output_arr[idx] = input_arr[idx] * 2
+
+    sig = (types.int32[:], types.int32[:])
+    k.compile(types.void(*sig))
+    llvm_ir = k.inspect_llvm(sig)
+
+    testing.filecheck(
+        """
+        CHECK: ![[VAR:[0-9]+]] = !DILocalVariable(name: "input_arr", arg: 1,{{.*}}type: ![[TY:[0-9]+]])
+        CHECK: ![[TY]] = {{(distinct )?}}!DICompositeType(tag: DW_TAG_structure_type,{{.*}}size: 448, {{.*}}elements: ![[ELEMS:[0-9]+]])
+        CHECK: ![[ELEMS]] = !{
+        CHECK-DAG: !DIDerivedType(tag: DW_TAG_member, name: "meminfo",{{.*}}size: 64)
+        CHECK-DAG: !DIDerivedType(tag: DW_TAG_member, name: "nitems",{{.*}}offset: 128)
+        CHECK-DAG: !DIDerivedType(tag: DW_TAG_member, name: "itemsize",{{.*}}offset: 192)
+        CHECK-DAG: !DIDerivedType(tag: DW_TAG_member, name: "data",{{.*}}offset: 256)
+        CHECK-DAG: !DIDerivedType(tag: DW_TAG_member, name: "shape",{{.*}}offset: 320)
+        CHECK-DAG: !DIDerivedType(tag: DW_TAG_member, name: "strides",{{.*}}offset: 384)
+        CHECK-DAG: !DIDerivedType(tag: DW_TAG_pointer_type,{{.*}}size: 64
+        CHECK-DAG: !DICompositeType(tag: DW_TAG_array_type,{{.*}}elements: ![[DIMS:[0-9]+]])
+        CHECK-DAG: !DISubrange(count: 1)
+        CHECK-DAG: !DILocalVariable(name: "output_arr", arg: 2,{{.*}}type: ![[TY]])
+        """,
+        llvm_ir,
+    )
+
+
+def test_llvm_ir_subprogram_name():
+    """The subprogram is named after the source, not the mangled symbol."""
+
+    @cuda.jit(debug=True, opt=False)
+    def k_foo(out, a):
+        out[0] = a + 1
+
+    sig = (types.int32[:], types.int32)
+    k_foo.compile(types.void(*sig))
+    llvm_ir = k_foo.inspect_llvm(sig)
+
+    testing.filecheck(
+        """
+        CHECK: !DISubprogram(name: "k_foo",
+        """,
+        llvm_ir,
+    )
+
+
+# struct Node { int32 value; Node *next; }. MLIR attributes are immutable and
+# uniqued, so #di_node cannot appear inside its own element list; the cycle goes
+# through #di_self instead, a composite carrying nothing but the same
+# recId = distinct[2]<> that #di_node carries. Following "next" leads
+# #di_next -> #di_next_ptr -> #di_self, never back to #di_node itself, so the
+# shared recursion id is all a translator has to reconnect them.
+_RECURSIVE_TYPE_MODULE = """
+#di_file = #llvm.di_file<"test.py" in ".">
+#di_cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_C, file = #di_file, isOptimized = false, emissionKind = Full>
+#di_i32 = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int32", sizeInBits = 32, encoding = DW_ATE_signed>
+#di_subroutine = #llvm.di_subroutine_type<types = #di_i32>
+#di_subprogram = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #di_cu, scope = #di_file, name = "rec_kernel", file = #di_file, line = 5, subprogramFlags = "Definition", type = #di_subroutine>
+#di_self = #llvm.di_composite_type<recId = distinct[2]<>, isRecSelf = true>
+#di_next_ptr = #llvm.di_derived_type<tag = DW_TAG_pointer_type, baseType = #di_self, sizeInBits = 64>
+#di_value = #llvm.di_derived_type<tag = DW_TAG_member, name = "value", baseType = #di_i32, sizeInBits = 32>
+#di_next = #llvm.di_derived_type<tag = DW_TAG_member, name = "next", baseType = #di_next_ptr, sizeInBits = 64, offsetInBits = 64>
+#di_node = #llvm.di_composite_type<recId = distinct[2]<>, tag = DW_TAG_structure_type, name = "Node", file = #di_file, line = 3, sizeInBits = 128, elements = #di_value, #di_next>
+#di_var_node = #llvm.di_local_variable<scope = #di_subprogram, name = "node", file = #di_file, line = 5, type = #di_node>
+#di_var_head = #llvm.di_local_variable<scope = #di_subprogram, name = "head", file = #di_file, line = 5, type = #di_next_ptr>
+#loc_fn = loc(fused<#di_subprogram>["test.py":5:0])
+#loc_stmt = loc(fused<#di_subprogram>["test.py":6:0])
+
+module attributes {gpu.container_module} {
+  gpu.module @kernels {
+    llvm.func @rec_kernel(%out: !llvm.ptr<1>) attributes {gpu.kernel} {
+      %one = llvm.mlir.constant(1 : i64) : i64
+      %slot = llvm.alloca %one x !llvm.struct<(i32, ptr)> : (i64) -> !llvm.ptr loc(#loc_stmt)
+      llvm.intr.dbg.declare #di_var_node = %slot : !llvm.ptr loc(#loc_stmt)
+      %head = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr loc(#loc_stmt)
+      llvm.intr.dbg.declare #di_var_head = %head : !llvm.ptr loc(#loc_stmt)
+      %c = llvm.mlir.constant(42 : i32) : i32
+      llvm.store %c, %out : i32, !llvm.ptr<1> loc(#loc_stmt)
+      llvm.return loc(#loc_stmt)
+    } loc(#loc_fn)
+  }
+}
+"""
+
+
+def test_recursive_type_refers_back_to_itself():
+    """A type that reaches itself survives translation instead of going opaque.
+
+    The "head" variable reaches the cycle without going through the composite,
+    which is the case that regresses if self-references are only resolved while
+    the composite is being translated.
+    """
+    options = {"debug": True, "opt": False}
+    cres = SimpleNamespace(
+        metadata={
+            "mlir_module_optimized": _RECURSIVE_TYPE_MODULE,
+            "targetoptions": options,
+        }
+    )
+    llvm_ir = mlir_optimization.get_llvmir(cres, options)
+
+    testing.filecheck(
+        """
+        CHECK: ![[NODE:[0-9]+]] = {{(distinct )?}}!DICompositeType(tag: DW_TAG_structure_type, name: "Node",{{.*}}size: 128, elements: ![[ELEMS:[0-9]+]])
+        CHECK: ![[ELEMS]] = !{![[VALUE:[0-9]+]], ![[NEXT:[0-9]+]]}
+        CHECK: ![[VALUE]] = !DIDerivedType(tag: DW_TAG_member, name: "value",{{.*}}size: 32)
+        CHECK: ![[NEXT]] = !DIDerivedType(tag: DW_TAG_member, name: "next",{{.*}}baseType: ![[PTR:[0-9]+]], size: 64, offset: 64)
+        CHECK: ![[PTR]] = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: ![[NODE]], size: 64
+        CHECK: !DILocalVariable(name: "head",{{.*}}type: ![[PTR]])
+        """,
+        llvm_ir,
     )

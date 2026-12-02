@@ -4,8 +4,209 @@ import logging
 
 logging.basicConfig(level=logging.DEBUG)
 import math
+import operator
 from numba_cuda_mlir import cuda
 import numpy as np
+import pytest
+
+
+ARITHMETIC_SIGNEDNESS_CASES = [
+    pytest.param(operator.add, np.int8(-56), np.int64(0), np.int64(-56), id="add"),
+    pytest.param(operator.sub, np.int8(-56), np.int64(0), np.int64(-56), id="sub"),
+    pytest.param(operator.mul, np.int8(-7), np.int64(2), np.int64(-14), id="mul"),
+    pytest.param(
+        operator.truediv,
+        np.int8(-7),
+        np.int64(2),
+        np.float64(-3.5),
+        id="truediv",
+    ),
+    pytest.param(
+        operator.add,
+        np.uint8(200),
+        np.int64(0),
+        np.int64(200),
+        id="unsigned-control",
+    ),
+    pytest.param(
+        operator.mod,
+        np.uint8(200),
+        np.int64(256),
+        np.int64(200),
+        id="mod-unsigned-source",
+    ),
+    pytest.param(
+        operator.floordiv,
+        np.uint8(200),
+        np.int64(2),
+        np.int64(100),
+        id="floordiv-unsigned-source",
+    ),
+    pytest.param(
+        operator.lshift,
+        np.int8(-56),
+        np.int64(1),
+        np.int64(-112),
+        id="lshift-signed-source",
+    ),
+    pytest.param(
+        operator.rshift,
+        np.int8(-56),
+        np.int64(1),
+        np.int64(-28),
+        id="rshift-signed-source",
+    ),
+    pytest.param(
+        operator.and_,
+        np.int8(-56),
+        np.int64(-1),
+        np.int64(-56),
+        id="and-signed-source",
+    ),
+    pytest.param(
+        operator.or_,
+        np.int8(-56),
+        np.int64(0),
+        np.int64(-56),
+        id="or-signed-source",
+    ),
+    pytest.param(
+        operator.xor,
+        np.int8(-56),
+        np.int64(0),
+        np.int64(-56),
+        id="xor-signed-source",
+    ),
+]
+
+
+@pytest.mark.parametrize("op,lhs,rhs,expected", ARITHMETIC_SIGNEDNESS_CASES)
+def test_arithmetic_operand_conversion_preserves_signedness(op, lhs, rhs, expected):
+    @cuda.jit
+    def kernel(lhs, rhs, out):
+        out[0] = op(lhs[0], rhs[0])
+
+    lhs = cuda.to_device(np.array([lhs]))
+    rhs = cuda.to_device(np.array([rhs]))
+    out = cuda.device_array(1, dtype=type(expected))
+    kernel[1, 1](lhs, rhs, out)
+    np.testing.assert_equal(out.copy_to_host()[0], expected)
+
+
+@pytest.mark.parametrize("op", [operator.neg, operator.invert], ids=["neg", "invert"])
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32])
+def test_unsigned_unary_wraparound(op, dtype):
+    @cuda.jit
+    def kernel(src, out):
+        out[0] = op(src[0])
+
+    limit = np.iinfo(dtype).max
+    values = np.array([0, 1, 7, limit // 2, limit // 2 + 1, limit], dtype=dtype)
+    expected = op(values).astype(np.int64)
+    got = np.empty(values.size, dtype=np.int64)
+    out = cuda.device_array(1, dtype=np.int64)
+    for i, value in enumerate(values):
+        src = cuda.to_device(np.array([value], dtype=dtype))
+        kernel[1, 1](src, out)
+        got[i] = out.copy_to_host()[0]
+    np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_float_not_equal_nan(dtype):
+    @cuda.jit
+    def kernel(lhs, rhs, unequal, self_unequal):
+        i = cuda.grid(1)
+        if i < lhs.size:
+            unequal[i] = lhs[i] != rhs[i]
+            self_unequal[i] = lhs[i] != lhs[i]
+
+    values = np.array([np.nan, -np.inf, -1.0, -0.0, 0.0, 1.0, np.inf], dtype=dtype)
+    lhs = np.repeat(values, values.size)
+    rhs = np.tile(values, values.size)
+    unequal = cuda.device_array(lhs.size, dtype=np.bool_)
+    self_unequal = cuda.device_array(lhs.size, dtype=np.bool_)
+    kernel[1, lhs.size](cuda.to_device(lhs), cuda.to_device(rhs), unequal, self_unequal)
+
+    np.testing.assert_array_equal(unequal.copy_to_host(), np.not_equal(lhs, rhs))
+    np.testing.assert_array_equal(self_unequal.copy_to_host(), np.isnan(lhs))
+
+
+# Every value below has its high bit set, so reading it as signed yields a
+# negative number and the wrong answer is obvious rather than a rounding
+# difference. math.ceil/floor/trunc of an integer are pure conversions, which
+# makes them the most direct probe of the integer-to-float widening itself.
+BIG_UINT64 = np.uint64(2**64 - 1024)
+BIG_UINT64_AS_FLOAT = 1.8446744073709552e19
+BIG_UINT32 = np.uint32(4000000000)
+
+MATH_SIGNEDNESS_CASES = [
+    pytest.param(math.floor, BIG_UINT64, BIG_UINT64_AS_FLOAT, id="floor-uint64"),
+    pytest.param(math.ceil, BIG_UINT64, BIG_UINT64_AS_FLOAT, id="ceil-uint64"),
+    pytest.param(math.trunc, BIG_UINT64, BIG_UINT64_AS_FLOAT, id="trunc-uint64"),
+    pytest.param(math.fabs, BIG_UINT64, BIG_UINT64_AS_FLOAT, id="fabs-uint64"),
+    pytest.param(math.sqrt, BIG_UINT64, 4294967296.0, id="sqrt-uint64"),
+    pytest.param(math.log, BIG_UINT64, math.log(BIG_UINT64_AS_FLOAT), id="log-uint64"),
+    pytest.param(math.floor, BIG_UINT32, 4000000000.0, id="floor-uint32"),
+    pytest.param(math.sqrt, BIG_UINT32, math.sqrt(4000000000.0), id="sqrt-uint32"),
+    pytest.param(math.floor, np.int64(-1024), -1024.0, id="floor-int64-control"),
+    pytest.param(math.fabs, np.int64(-1024), 1024.0, id="fabs-int64-control"),
+    pytest.param(math.sqrt, np.int64(1024), 32.0, id="sqrt-int64-control"),
+    pytest.param(math.floor, np.int32(-4), -4.0, id="floor-int32-control"),
+]
+
+
+@pytest.mark.parametrize("fn,value,expected", MATH_SIGNEDNESS_CASES)
+def test_math_operand_conversion_preserves_signedness(fn, value, expected):
+    @cuda.jit
+    def kernel(src, out):
+        out[0] = fn(src[0])
+
+    src = cuda.to_device(np.array([value]))
+    out = cuda.device_array(1, dtype=np.float64)
+    kernel[1, 1](src, out)
+    # The f32 conversion path for 32-bit sources costs a few digits, so compare
+    # with a tolerance rather than exactly.
+    np.testing.assert_allclose(out.copy_to_host()[0], expected, rtol=1e-6)
+
+
+NARROW_INTEGER_CASES = [
+    pytest.param(math.sqrt, np.uint8(200), math.sqrt(200), id="sqrt-uint8"),
+    pytest.param(math.sqrt, np.int8(100), math.sqrt(100), id="sqrt-int8"),
+    pytest.param(math.sqrt, np.uint16(60000), math.sqrt(60000), id="sqrt-uint16"),
+    pytest.param(math.sqrt, np.int16(300), math.sqrt(300), id="sqrt-int16"),
+    pytest.param(math.floor, np.uint8(200), 200.0, id="floor-uint8"),
+    pytest.param(math.floor, np.int8(-56), -56.0, id="floor-int8"),
+    pytest.param(math.floor, np.uint16(60000), 60000.0, id="floor-uint16"),
+    pytest.param(math.floor, np.int16(-300), -300.0, id="floor-int16"),
+    pytest.param(math.fabs, np.int8(-56), 56.0, id="fabs-int8"),
+]
+
+
+@pytest.mark.parametrize("fn,value,expected", NARROW_INTEGER_CASES)
+def test_math_accepts_narrow_integer_widths(fn, value, expected):
+    """8- and 16-bit sources used to raise ValueError instead of lowering."""
+
+    @cuda.jit
+    def kernel(src, out):
+        out[0] = fn(src[0])
+
+    src = cuda.to_device(np.array([value]))
+    out = cuda.device_array(1, dtype=np.float64)
+    kernel[1, 1](src, out)
+    np.testing.assert_allclose(out.copy_to_host()[0], expected, rtol=1e-6)
+
+
+def test_math_binary_operand_conversion_preserves_signedness():
+    @cuda.jit
+    def kernel(x, y, out):
+        out[0] = math.hypot(x[0], y[0])
+
+    x = cuda.to_device(np.array([BIG_UINT64]))
+    y = cuda.to_device(np.array([np.uint64(0)]))
+    out = cuda.device_array(1, dtype=np.float64)
+    kernel[1, 1](x, y, out)
+    np.testing.assert_allclose(out.copy_to_host()[0], BIG_UINT64_AS_FLOAT, rtol=1e-6)
 
 
 def test_math_ceil():
@@ -149,6 +350,79 @@ def test_rounding_functions():
     assert c_result == -2.0
 
 
+@pytest.mark.parametrize(
+    "dtype", [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64]
+)
+def test_round_integer(dtype):
+    @cuda.jit
+    def kernel(values, out):
+        i = cuda.grid(1)
+        if i < values.size:
+            out[i] = round(values[i])
+
+    limits = np.iinfo(dtype)
+    values = [limits.min, 0, 1, 7, limits.max]
+    if limits.min < 0:
+        values.extend([-7, -1])
+    if limits.bits == 64:
+        values.append(2**53 + 1)
+    values = np.array(values, dtype=dtype)
+    out = np.zeros(values.size, dtype=np.uint64 if dtype == np.uint64 else np.int64)
+    kernel[1, 32](values, out)
+    np.testing.assert_array_equal(out, values)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_round_boolean(value):
+    """round(bool) is 1 or 0.
+
+    ``Boolean`` is not a subclass of ``Integer`` in Numba's type hierarchy, so
+    the integer lowering does not cover it, and the generic lowering emits a
+    float rounding op on an ``i1``.
+    """
+
+    @cuda.jit
+    def kernel(values, out):
+        i = cuda.grid(1)
+        if i < values.size:
+            out[i] = round(values[i])
+
+    values = np.array([value], dtype=np.bool_)
+    out = np.zeros(1, dtype=np.int64)
+    kernel[1, 1](values, out)
+    np.testing.assert_array_equal(out, [int(round(value))])
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint32, np.uint64])
+@pytest.mark.parametrize("ndigits", [3, 1, 0, -1, -2, -4])
+def test_round_integer_ndigits(ndigits, dtype):
+    """round(int, ndigits) computes through the float operand the signature declares.
+
+    Numba types ``round(int64, int64)`` as ``(float64, int64) -> float64``, so
+    the result is a float even though Python returns an int here.  Only the
+    value is pinned.
+    """
+
+    @cuda.jit
+    def kernel(values, digits, out):
+        i = cuda.grid(1)
+        if i < values.size:
+            out[i] = round(values[i], digits[0])
+
+    limits = np.iinfo(dtype)
+    values = [0, 7, 12345, 98765]
+    if limits.min < 0:
+        values.append(-12345)
+    else:
+        values.extend([2 ** (limits.bits - 1), 2 ** (limits.bits - 1) + 1, limits.max])
+    values = np.array(values, dtype=dtype)
+    digits = np.array([ndigits], dtype=np.int64)
+    out = np.zeros(values.size, dtype=np.float64)
+    kernel[1, 8](values, digits, out)
+    expected = np.array([round(float(v), ndigits) for v in values], dtype=np.float64)
+    np.testing.assert_array_equal(out, expected)
+
+
 def test_abs_fabs():
     """Test absolute value functions"""
 
@@ -182,6 +456,46 @@ def test_unary_operators():
 
     assert x_result == -5.0
     assert y_result == 3.0
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex128])
+def test_negation_signs(dtype):
+    """-x flips the sign of zeros and infinities too, in every component"""
+
+    @cuda.jit()
+    def neg_kernel(out, inp):
+        i = cuda.grid(1)
+        if i < out.shape[0]:
+            out[i] = -inp[i]
+
+    values = [0.0, -0.0, 1.5, -1.5, np.inf, -np.inf]
+    if dtype == np.complex128:
+        values = [complex(re, im) for re in values for im in values]
+    inp = np.array(values, dtype=dtype)
+    out = cuda.to_device(np.empty_like(inp))
+    neg_kernel[1, inp.size, 0, 0](out, cuda.to_device(inp))
+
+    result = out.copy_to_host()
+    expected = -inp
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(np.signbit(result.real), np.signbit(expected.real))
+    np.testing.assert_array_equal(np.signbit(result.imag), np.signbit(expected.imag))
+
+
+def test_negated_constants():
+    """Negated constants keep the sign of the negation when folded"""
+
+    @cuda.jit()
+    def const_kernel(out):
+        zero = 0.0
+        out[0] = -zero
+        out[1] = -np.nan
+        out[2] = -np.inf
+
+    out = cuda.to_device(np.zeros(3))
+    const_kernel[1, 1, 0, 0](out)
+
+    np.testing.assert_array_equal(np.signbit(out.copy_to_host()), [True, True, True])
 
 
 def test_floor_division():
@@ -269,6 +583,44 @@ def test_modulo_operator():
     assert x_result == 1
     assert y_result == 1
     np.testing.assert_almost_equal(z_result, 0.0, decimal=5)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    "x, y",
+    [
+        (1.0, 0.1),
+        (1e17, 3.0),
+        (5.0, np.inf),
+        (-5.0, np.inf),
+        (-7.5, 2.0),
+        (7.5, -2.0),
+        (-0.0, 1.0),
+        (0.0, -1.0),
+        (-1e-30, 1.0),
+        (5.0, 0.0),
+    ],
+)
+def test_float_modulo_floordiv(dtype, x, y):
+    """% and // on floats match Python's results, even where x / y rounds"""
+
+    @cuda.jit()
+    def mod_floordiv_kernel(out, x, y):
+        out[0] = x[0] % y[0]
+        out[1] = x[0] // y[0]
+
+    xs, ys = np.array([x], dtype=dtype), np.array([y], dtype=dtype)
+    out = cuda.to_device(np.zeros(2, dtype=dtype))
+    mod_floordiv_kernel[1, 1, 0, 0](out, cuda.to_device(xs), cuda.to_device(ys))
+
+    # NumPy's float scalars follow Python's algorithm, and give nan and x / 0 for
+    # a zero divisor instead of raising
+    with np.errstate(divide="ignore", invalid="ignore"):
+        expected = np.array([xs[0] % ys[0], xs[0] // ys[0]], dtype=dtype)
+    result = out.copy_to_host()
+    np.testing.assert_array_equal(result, expected)
+    not_nan = ~np.isnan(expected)
+    np.testing.assert_array_equal(np.signbit(result[not_nan]), np.signbit(expected[not_nan]))
 
 
 def test_bitwise_shift_operators():
@@ -588,6 +940,32 @@ def test_hypot():
     np.testing.assert_almost_equal(result.copy_to_host()[0], 5.0, decimal=5)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_hypot_without_overflow(dtype):
+    """hypot neither overflows nor underflows when its result is representable"""
+
+    @cuda.jit()
+    def hypot_kernel(np_out, math_out, array_out, x, y):
+        i = cuda.grid(1)
+        if i < x.size:
+            np_out[i] = np.hypot(x[i], y[i])
+            math_out[i] = math.hypot(x[i], y[i])
+        if i == 0:
+            np.hypot(x, y, array_out)
+
+    # The squares of the first pair overflow and those of the second underflow
+    big, small = (1e30, 1e-30) if dtype == np.float32 else (1e200, 1e-200)
+    x = np.array([big, 3 * small, np.inf, 0.0, 3.0], dtype=dtype)
+    y = np.array([big, 4 * small, np.nan, 0.0, 4.0], dtype=dtype)
+    outs = [cuda.to_device(np.zeros_like(x)) for _ in range(3)]
+    hypot_kernel[1, x.size, 0, 0](*outs, cuda.to_device(x), cuda.to_device(y))
+
+    expected = np.hypot(x, y)
+    rtol = 1e-6 if dtype == np.float32 else 1e-12
+    for out in outs:
+        np.testing.assert_allclose(out.copy_to_host(), expected, rtol=rtol)
+
+
 def test_complex_from_different_float_types():
     """Test creating complex128 from float32 inputs (type conversion)."""
 
@@ -821,6 +1199,41 @@ def test_remainder():
     y = cuda.to_device(np.array([3.0]))
     remainder_kernel[1, 1, 0, 0](result, x, y)
     np.testing.assert_almost_equal(result.copy_to_host()[0], 1.0, decimal=5)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    "x, y",
+    [
+        (1e17, 3.0),
+        (5.0, np.inf),
+        (-5.0, np.inf),
+        (-0.0, 1.0),
+        (-7.5, 2.0),
+        (7.0, -2.0),
+        (5.0, 2.0),
+        (1.0, 0.1),
+        (1e30, 1e-30),
+    ],
+)
+def test_fmod_remainder_exact(dtype, x, y):
+    """fmod and remainder are exact, even where x / y rounds"""
+
+    @cuda.jit()
+    def fmod_remainder_kernel(out, x, y):
+        out[0] = math.fmod(x[0], y[0])
+        out[1] = math.remainder(x[0], y[0])
+
+    xs, ys = np.array([x], dtype=dtype), np.array([y], dtype=dtype)
+    out = cuda.to_device(np.zeros(2, dtype=dtype))
+    fmod_remainder_kernel[1, 1, 0, 0](out, cuda.to_device(xs), cuda.to_device(ys))
+
+    # Both results are exact, so they are representable in dtype
+    xf, yf = float(xs[0]), float(ys[0])
+    expected = np.array([math.fmod(xf, yf), math.remainder(xf, yf)], dtype=dtype)
+    result = out.copy_to_host()
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(np.signbit(result), np.signbit(expected))
 
 
 def test_pow():
