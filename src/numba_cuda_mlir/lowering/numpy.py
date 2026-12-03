@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-from dataclasses import dataclass
 import functools
 import operator
 from numba_cuda_mlir import lowering_utilities
@@ -1114,90 +1113,6 @@ def _lower_record_array_getitem(builder, target, args, kwargs):
     trace("Record array getitem: stored ptr to %s", target.name)
 
 
-def _get_memref_strides(memref_type: ir.MemRefType) -> list[int]:
-    """Extract static strides from a memref's layout, computing C-contiguous
-    strides when the layout is the default identity map."""
-    dyn = ir.ShapedType.get_dynamic_stride_or_offset()
-    dyn_size = ir.ShapedType.get_dynamic_size()
-    layout = memref_type.layout
-    if isinstance(layout, ir.StridedLayoutAttr):
-        return list(layout.strides)
-    source_shape = list(memref_type.shape)
-    result = []
-    for i in range(memref_type.rank):
-        suffix = source_shape[i + 1 :]
-        if all(d != dyn_size for d in suffix):
-            stride = 1
-            for d in suffix:
-                stride *= d
-            result.append(stride)
-        else:
-            result.append(dyn)
-    return result
-
-
-def _rank_reducing_subview(
-    array: ir.Value,
-    sv_offsets: list[ir.Value],
-    sv_sizes: list[ir.Value],
-    sv_strides: list[ir.Value],
-    dims_to_drop: list[bool],
-) -> ir.Value:
-    """Create a memref.subview that drops dimensions marked in *dims_to_drop*,
-    then collapse_shape to produce the rank-reduced result.  This is used for
-    both ``arr[i]`` and ``arr[(i, j)]`` style indexing where scalar indices
-    reduce the array rank."""
-    array_type: ir.MemRefType = array.type
-    source_rank = array_type.rank
-    dyn = ir.ShapedType.get_dynamic_stride_or_offset()
-    dyn_size = ir.ShapedType.get_dynamic_size()
-
-    subview_shape = [1 if dims_to_drop[i] else dyn_size for i in range(source_rank)]
-    source_strides = _get_memref_strides(array_type)
-
-    subview_type = ir.MemRefType.get(
-        subview_shape,
-        array_type.element_type,
-        layout=ir.StridedLayoutAttr.get(dyn, source_strides),
-        memory_space=array_type.memory_space,
-    )
-    subview = memref.subview(array, sv_offsets, sv_sizes, sv_strides, result_type=subview_type)
-
-    # Build reassociation: group each dropped dim with the next kept dim.
-    reassociation: list[list[int]] = []
-    pending: list[int] = []
-    for i in range(source_rank):
-        pending.append(i)
-        if not dims_to_drop[i]:
-            reassociation.append(pending)
-            pending = []
-    if pending:
-        if reassociation:
-            reassociation[-1].extend(pending)
-        else:
-            reassociation.append(pending)
-
-    # Compute result strides for the collapsed memref. A dimension group
-    # requires a dynamic stride if any source dimension in the group has a
-    # dynamic stride OR a dynamic size (since the product of sizes affects
-    # the effective stride after collapsing).
-    result_strides = []
-    for group in reassociation:
-        needs_dyn = any(source_strides[d] == dyn or subview_shape[d] == dyn_size for d in group)
-        if needs_dyn:
-            result_strides.append(dyn)
-        else:
-            result_strides.append(source_strides[group[-1]])
-    n_kept = len(result_strides)
-    result_type = ir.MemRefType.get(
-        [dyn_size] * n_kept,
-        array_type.element_type,
-        layout=ir.StridedLayoutAttr.get(dyn, result_strides),
-        memory_space=array_type.memory_space,
-    )
-    return memref.collapse_shape(result_type, subview, reassociation)
-
-
 def _normalize_negative_index(
     array: ir.Value, index: ir.Value | int, dim: int, index_numba_type: types.Type | None = None
 ) -> ir.Value:
@@ -1259,110 +1174,11 @@ def lower_array_getitem(builder, target, args, kwargs):
         sv_sizes = [index_of(1)] + [memref.dim(array, index_of(i)) for i in range(1, rank)]
         sv_strides = [index_of(1)] * rank
         dims_to_drop = [True] + [False] * (rank - 1)
-        value = _rank_reducing_subview(array, sv_offsets, sv_sizes, sv_strides, dims_to_drop)
+        value = lowering_utilities.strided_view(
+            array, sv_offsets, sv_sizes, sv_strides, dims_to_drop
+        )
 
     builder.store_var(target, value)
-
-
-@dataclass
-class MemRefSlice:
-    offset: ir.Value
-    size: ir.Value
-    stride: ir.Value
-    static_offset: int
-    static_size: int
-    static_stride: int
-
-    @staticmethod
-    def get(array: ir.Value, slice: Slice):
-        from numba_cuda_mlir.lowering_utilities import try_extract_constant as extract
-
-        # first, last, step, static first, static last, static step
-        f, l, s, sf, sl, ss = [None for _ in range(6)]
-
-        # size, static size
-        sz, ssz = None, None
-
-        if v := extract(slice.start):
-            sf = v
-        else:
-            f = slice.start
-        if v := extract(slice.stop):
-            sl = v
-        elif slice.stop is None:
-            l = memref.dim(array, index_of(0))
-        else:
-            l = slice.stop
-        if v := extract(slice.step):
-            ss = v
-        else:
-            s = slice.step
-
-        if sf and sl:
-            ssz = sl - sf
-        else:
-            sz = l - f
-
-        return MemRefSlice(
-            offset=f,
-            size=sz,
-            stride=s,
-            static_offset=sf,
-            static_size=ssz,
-            static_stride=ss,
-        )
-
-
-class MemRefSlices:
-    def __init__(self, *slices: list[MemRefSlice]):
-        self.slices = slices
-
-    def __add__(self, other: "MemRefSlices") -> "MemRefSlices":
-        return MemRefSlices(*self.slices, *other.slices)
-
-    def __len__(self):
-        return len(self.slices)
-
-    def subview(self, mr: ir.Value) -> dict[str, list[ir.Value | int]]:
-        # TODO(ajm): replace with tensor.generate
-        kws = {
-            "offsets": [
-                (slice.static_offset if slice.static_offset is not None else slice.offset)
-                for slice in self.slices
-            ],
-            "sizes": [
-                (slice.static_size if slice.static_size is not None else slice.size)
-                for slice in self.slices
-            ],
-            "strides": [
-                (slice.static_stride if slice.static_stride is not None else slice.stride)
-                for slice in self.slices
-            ],
-        }
-        dyn = ir.ShapedType.get_dynamic_stride_or_offset()
-        source_strides, _ = mr.type.get_strides_and_offset()
-        result_strides = []
-        for src_stride, s in zip(source_strides, self.slices):
-            if s.static_stride is not None and src_stride != dyn:
-                result_strides.append(src_stride * s.static_stride)
-            else:
-                result_strides.append(dyn)
-        layout = ir.StridedLayoutAttr.get(offset=dyn, strides=result_strides)
-        mrt = ir.MemRefType.get(
-            element_type=mr.type.element_type,
-            shape=[
-                (slice.static_size if slice.static_size is not None else dyn)
-                for slice in self.slices
-            ],
-            layout=layout,
-            memory_space=mr.type.memory_space,
-        )
-        return memref.subview(mr, **kws, result_type=mrt)
-
-
-def slice_memref(mr: ir.Value, mrs: MemRefSlices) -> ir.Value:
-    value = mrs.subview(mr)
-    return value
 
 
 def _slice_bounds(builder, array, slice_value, dim=0):
@@ -1418,35 +1234,13 @@ def _slice_bounds(builder, array, slice_value, dim=0):
 def lower_array_slice_getitem(builder, target, args, kwargs):
     trace()
     mr = builder.load_var(args[0])
-    mr_type = mr.type
-    dtype = mr_type.element_type
-    rank = mr_type.rank
+    rank = mr.type.rank
     slice = builder.load_var(args[1])
-    start, stop, step, first_size = _slice_bounds(builder, mr, slice)
-    starts, stops, steps = [start], [stop], [step]
-    for i in range(1, rank):
-        starts.append(index_of(0))
-        stops.append(memref.dim(mr, index_of(i)))
-        steps.append(index_of(1))
-
-    dyn = ir.ShapedType.get_dynamic_stride_or_offset()
-    source_strides, _ = mr_type.get_strides_and_offset()
-    result_strides = []
-    for src_stride, step in zip(source_strides, steps):
-        step_val = try_extract_constant(step)
-        if step_val is not None and src_stride != dyn:
-            result_strides.append(src_stride * step_val)
-        else:
-            result_strides.append(dyn)
-    layout = ir.StridedLayoutAttr.get(offset=dyn, strides=result_strides)
-    mrt = ir.MemRefType.get(
-        element_type=dtype,
-        shape=[dyn for _ in range(rank)],
-        layout=layout,
-        memory_space=mr_type.memory_space,
-    )
+    start, _, step, first_size = _slice_bounds(builder, mr, slice)
+    offsets = [start] + [index_of(0)] * (rank - 1)
     sizes = [first_size] + [memref.dim(mr, index_of(i)) for i in range(1, rank)]
-    mr = memref.subview(mr, offsets=starts, sizes=sizes, strides=steps, result_type=mrt)
+    strides = [step] + [index_of(1)] * (rank - 1)
+    mr = lowering_utilities.strided_view(mr, offsets, sizes, strides)
     builder.store_var(target, mr)
 
 
@@ -2027,7 +1821,7 @@ def lower_array_tuple_getitem(builder: MLIRLower, target, args, kwargs):
                 raise InternalCompilerError(
                     f"Result rank {n_kept} does not match target type ndim {target_type.ndim}"
                 )
-            value = _rank_reducing_subview(
+            value = lowering_utilities.strided_view(
                 array, full_offsets, full_sizes, full_strides, full_is_scalar
             )
             builder.store_var(target, value)
