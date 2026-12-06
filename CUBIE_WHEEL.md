@@ -109,31 +109,33 @@ cp311–cp314 × manylinux_2_28 x86_64 / manylinux_2_28 aarch64 /
 win_amd64; cp314t omitted — cubie has no free-threaded support).
 Append `[skip ci]` to a commit subject for docs-only pushes.
 
-The `build-llvm7` jobs build the LLVM 7 library from this branch with
-`ci/build-llvm7.sh`, once per platform (Linux in the manylinux_2_28
-image). The library exports only the functions in this branch's
-`cext/mlir-llvm70/llvm7-exports.txt`, which the native PR branches
-extend, so NVIDIA's prebuilt LLVM 7 cannot be used. The result is kept
-in the Actions cache under the key `ci/llvm-cache-key.sh llvm7`
-computes from the LLVM 7 tag, the build script and the export list:
+The workflow builds the LLVM 7 library from this branch with
+`ci/build-llvm7.sh`, once per platform, in the manylinux_2_28 image on
+Linux. The script exports only the functions listed in this branch's
+`cext/mlir-llvm70/llvm7-exports.txt`, and the native PR branches add
+functions to that list, so the wheel cannot use NVIDIA's prebuilt
+LLVM 7. The workflow keeps the library in the Actions cache under the
+key that `ci/llvm-cache-key.sh llvm7` computes from the LLVM 7 tag,
+the build script and the export list.
 
-- Expect the cold build on a release. Caches belong to the branch
-  that saved them, and GitHub evicts a cache unused for 7 days, so a
-  rebuild weeks later starts cold. A cold build takes about
-  <LLVM7_COLD> on the slowest platform; a warm run skips it.
-- A change to any of the native branches' export lists changes the
-  key and rebuilds the library.
+- Expect a release build to start cold. GitHub lets a run restore
+  only caches saved on its own branch or on the default branch, and
+  deletes a cache that nobody has used for 7 days. A cold LLVM 7
+  build takes about <LLVM7_COLD> on the slowest platform; a warm run
+  restores the library in seconds.
+- Merging a branch that changes the export list changes the key, and
+  the next run rebuilds the library.
 
-The build does not compile modern LLVM. The `find-llvm` job locates
+The workflow does not build modern LLVM. The `find-llvm` job finds
 the newest successful NVIDIA CI run on their `main` whose
 `LLVM_MODERN_COMMIT` matches this branch's, and the build jobs
-download that run's `llvm-modern-install-*` artifacts (refreshed on
-every upstream push, ~90-day retention). Consequences:
+download that run's `llvm-modern-install-*` artifacts. NVIDIA's CI
+uploads them on every push to main, and GitHub keeps them about 90
+days. Consequences:
 
-- **If upstream bumps the modern LLVM pin**, this branch must be
-  rebased so the pin matches a run that still has live artifacts —
-  `find-llvm` fails loudly ("No NVIDIA CI run … matching") when it
-  doesn't.
+- **If upstream bumps the modern LLVM pin**, rebase this branch so the
+  pin matches a run that still has live artifacts. `find-llvm` fails
+  with "No NVIDIA CI run … matching" when none does.
 - A specific run can be forced with the `upstream-run-id` dispatch
   input.
 - If the default workflow token stops being able to download the
