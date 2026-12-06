@@ -120,9 +120,10 @@ the build script and the export list.
 
 - Expect a release build to start cold. GitHub lets a run restore
   only caches saved on its own branch or on the default branch, and
-  deletes a cache that nobody has used for 7 days. A cold LLVM 7
-  build takes about <LLVM7_COLD> on the slowest platform; a warm run
-  restores the library in seconds.
+  deletes a cache that nobody has used for 7 days. On an upstream
+  base that includes numba-cuda-mlir 491, a cold LLVM 7 build takes
+  about 10 minutes on Windows, the slowest platform; a warm run
+  restores the library in under a minute.
 - Merging a branch that changes the export list changes the key, and
   the next run rebuilds the library.
 
