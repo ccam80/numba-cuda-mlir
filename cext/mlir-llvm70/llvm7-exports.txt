@@ -117,6 +117,7 @@ LLVMGetBasicBlockTerminator
 LLVMGetBufferSize
 LLVMGetBufferStart
 LLVMGetInsertBlock
+LLVMGetMDKindIDInContext
 LLVMGetNamedFunction
 LLVMGetNamedGlobal
 LLVMGetParam
@@ -144,6 +145,7 @@ LLVMSetDataLayout
 LLVMSetFunctionCallConv
 LLVMSetInitializer
 LLVMSetLinkage
+LLVMSetMetadata
 LLVMSetSection
 LLVMSetSubprogram
 LLVMSetTarget
@@ -152,6 +154,8 @@ LLVMSetVolatile
 LLVMStructCreateNamed
 LLVMStructSetBody
 LLVMStructTypeInContext
+LLVMTemporaryMDNode
+LLVMValueAsMetadata
 LLVMVectorType
 LLVMVoidTypeInContext
 LLVMWriteBitcodeToMemoryBuffer
