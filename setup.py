@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import os
+import platform
 import shutil
 import sys
 import sysconfig
@@ -12,6 +13,7 @@ from setuptools.extension import Extension
 
 ROOT = Path(__file__).resolve().parent
 IS_WINDOWS = os.name == "nt"
+IS_WINDOWS_ARM64 = IS_WINDOWS and platform.machine() == "ARM64"
 _WINDOWS_DLL_SEARCH_MARKER = "# numba-cuda-mlir: bundled Windows DLL search paths"
 
 
@@ -53,21 +55,18 @@ def _shared_lib_name(name: str) -> str:
 
 
 def _find_mlir_python_capi() -> str | None:
-    """Find the MLIRPythonCAPI link library, preferring the MLIR_DIR install.
+    """Find the MLIR Python CAPI link library, preferring the MLIR_DIR install.
 
     When MLIR_DIR is set (pointing to <install>/lib/cmake/mlir), look for
     the library under <install>/python_packages/numba_cuda_mlir_mlir/numba_cuda_mlir/_mlir/_mlir_libs/
-    (our custom install prefix). This ensures libMLIRToLLVM70.so links against
-    the same libMLIRPythonCAPI.so that will be loaded at runtime.
+    (our custom install prefix). This ensures MLIRToLLVM70 links against the
+    same CAPI library that will be loaded at runtime.
     """
-    capi_names = ["MLIRPythonCAPI.lib"] if IS_WINDOWS else ["libMLIRPythonCAPI.so"]
+    capi_name = "MLIRPythonCAPI-numba_cuda_mlir"
+    capi_names = [f"{capi_name}.lib"] if IS_WINDOWS else [f"lib{capi_name}.so"]
     mlir_dir = os.environ.get("MLIR_DIR")
     if mlir_dir:
         install_root = Path(mlir_dir).resolve().parent.parent.parent
-        if IS_WINDOWS:
-            capi = install_root / "lib" / "MLIRPythonCAPI.lib"
-            if capi.exists():
-                return str(capi)
         mlir_libs = (
             install_root
             / "python_packages"
@@ -136,7 +135,7 @@ class BuildExtWithCmake(build_ext):
             # import lib and call C functions only. The per-binary
             # constraint that does apply is that every .obj and statically-
             # linked .lib feeding *this* cmake build must also use /MT;
-            # ci/build-windows.sh sets the same flag for the LLVM static
+            # ci/build-llvm-modern.sh sets the same flag for the LLVM static
             # libs and MLIRPythonCAPI, so MLIRToLLVM70 here can link them.
             cmake_cmd.append("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded")
         python_root = Path(sys.executable).resolve().parent
@@ -154,15 +153,17 @@ class BuildExtWithCmake(build_ext):
                 cmake_cmd.append(f"-D{launcher_var}={launcher}")
         mlir_dir = os.environ.get("MLIR_DIR")
         if mlir_dir:
-            cmake_cmd += ["-DBUILD_LLVM70=ON", f"-DMLIR_DIR={mlir_dir}"]
-            capi = _find_mlir_python_capi()
-            if capi:
-                cmake_cmd.append(f"-DLLVM70_MLIR_PYTHON_CAPI={capi}")
-            else:
-                print(
-                    "WARNING: MLIR_DIR is set but the MLIRPythonCAPI link library "
-                    "was not found; MLIRToLLVM70 will not link against MLIRPythonCAPI."
-                )
+            cmake_cmd.append(f"-DMLIR_DIR={mlir_dir}")
+            if not IS_WINDOWS_ARM64:
+                cmake_cmd.append("-DBUILD_LLVM70=ON")
+                capi = _find_mlir_python_capi()
+                if capi:
+                    cmake_cmd.append(f"-DLLVM70_MLIR_PYTHON_CAPI={capi}")
+                else:
+                    print(
+                        "WARNING: MLIR_DIR is set but the MLIRPythonCAPI link library "
+                        "was not found; MLIRToLLVM70 will not link against MLIRPythonCAPI."
+                    )
         self.spawn(cmake_cmd)
         parallel = 1 if self.parallel is None else self.parallel
         self.spawn(["cmake", "--build", build_dir, "-j", str(parallel)])
@@ -205,7 +206,8 @@ class BuildExtWithCmake(build_ext):
                     mlir_dest.symlink_to(llvm70_capi)
                 else:
                     shutil.copy2(llvm70_capi, mlir_dest)
-        self._stage_libllvm7()
+        if not IS_WINDOWS_ARM64:
+            self._stage_libllvm7()
 
     def _stage_mlir_bindings(self):
         """Copy MLIR Python bindings from the LLVM install into the wheel."""
@@ -237,7 +239,8 @@ class BuildExtWithCmake(build_ext):
             if dest.exists():
                 shutil.rmtree(dest)
             print(f"Staging MLIR Python bindings: {mlir_pkg} -> {dest}")
-            shutil.copytree(str(mlir_pkg), str(dest))
+            # Import libraries (.lib) are only needed to link cext at build time.
+            shutil.copytree(str(mlir_pkg), str(dest), ignore=shutil.ignore_patterns("*.lib"))
         _patch_mlir_windows_dll_search(dest)
 
     def _stage_libllvm7(self):

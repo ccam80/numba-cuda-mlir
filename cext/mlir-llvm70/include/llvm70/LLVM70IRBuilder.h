@@ -55,6 +55,9 @@ public:
   LLVMTypeRef ptrTy(LLVMTypeRef elemTy, unsigned addrSpace = 0);
   LLVMTypeRef arrayTy(LLVMTypeRef elemTy, unsigned count);
   LLVMTypeRef structTy(LLVMTypeRef *elems, unsigned count, bool packed);
+  LLVMTypeRef namedStructTy(const char *name);
+  void setStructBody(LLVMTypeRef structTy, LLVMTypeRef *elems, unsigned count,
+                     bool packed);
   LLVMTypeRef funcTy(LLVMTypeRef ret, LLVMTypeRef *params, unsigned count,
                      bool varArg);
   LLVMTypeRef vectorTy(LLVMTypeRef elemTy, unsigned count);
@@ -71,6 +74,8 @@ public:
   // --- Basic blocks ---
   LLVMBasicBlockRef appendBB(LLVMValueRef fn, const char *name);
   void positionAtEnd(LLVMBasicBlockRef bb);
+  void positionBefore(LLVMValueRef inst);
+  LLVMValueRef getTerminator(LLVMBasicBlockRef bb);
   LLVMBasicBlockRef getInsertBlock();
 
   // --- Constants ---
@@ -79,6 +84,8 @@ public:
   LLVMValueRef constNull(LLVMTypeRef ty);
   LLVMValueRef getUndef(LLVMTypeRef ty);
   LLVMValueRef constStruct(LLVMValueRef *vals, unsigned count, bool packed);
+  LLVMValueRef constNamedStruct(LLVMTypeRef structTy, LLVMValueRef *vals,
+                                unsigned count);
   LLVMValueRef constArray(LLVMTypeRef elemTy, LLVMValueRef *vals,
                           unsigned count);
   LLVMValueRef constVector(LLVMValueRef *vals, unsigned count);
@@ -100,8 +107,14 @@ public:
 
   // --- Arithmetic ---
   LLVMValueRef buildAdd(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
+  LLVMValueRef buildNSWAdd(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
+  LLVMValueRef buildNUWAdd(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
   LLVMValueRef buildSub(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
+  LLVMValueRef buildNSWSub(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
+  LLVMValueRef buildNUWSub(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
   LLVMValueRef buildMul(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
+  LLVMValueRef buildNSWMul(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
+  LLVMValueRef buildNUWMul(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
   LLVMValueRef buildSDiv(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
   LLVMValueRef buildUDiv(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
   LLVMValueRef buildSRem(LLVMValueRef lhs, LLVMValueRef rhs, const char *name);
@@ -139,6 +152,7 @@ public:
                                 unsigned numIdx, const char *name);
   LLVMValueRef buildStructGEP(LLVMValueRef ptr, unsigned idx,
                               const char *name);
+  void setVolatile(LLVMValueRef memAccessInst, bool isVolatile);
 
   // --- Atomics ---
   LLVMValueRef buildAtomicRMW(LLVMAtomicRMWBinOp op, LLVMValueRef ptr,
@@ -215,7 +229,8 @@ public:
                                       bool fullDebug = false);
   LLVMMetadataRef createDISubroutineType(LLVMMetadataRef file);
   LLVMMetadataRef createDIFunction(LLVMMetadataRef scope, const char *name,
-                                   size_t nameLen, LLVMMetadataRef file,
+                                   size_t nameLen, const char *linkageName,
+                                   size_t linkageNameLen, LLVMMetadataRef file,
                                    unsigned lineNo, LLVMMetadataRef type);
   void setSubprogram(LLVMValueRef fn, LLVMMetadataRef sp);
   void setDebugLocation(unsigned line, unsigned col, LLVMMetadataRef scope);
@@ -225,10 +240,84 @@ public:
   LLVMMetadataRef createDIBasicType(const char *name, size_t nameLen,
                                     uint64_t sizeInBits,
                                     LLVMDWARFTypeEncoding encoding);
+  LLVMMetadataRef createDIPointerType(LLVMMetadataRef pointeeTy,
+                                      uint64_t sizeInBits,
+                                      uint32_t alignInBits,
+                                      unsigned addressSpace, const char *name,
+                                      size_t nameLen);
+  LLVMMetadataRef createDIStructType(LLVMMetadataRef scope, const char *name,
+                                     size_t nameLen, LLVMMetadataRef file,
+                                     unsigned lineNo, uint64_t sizeInBits,
+                                     uint32_t alignInBits,
+                                     LLVMMetadataRef *elements,
+                                     unsigned numElements);
+  LLVMMetadataRef createDIUnionType(LLVMMetadataRef scope, const char *name,
+                                    size_t nameLen, LLVMMetadataRef file,
+                                    unsigned lineNo, uint64_t sizeInBits,
+                                    uint32_t alignInBits,
+                                    LLVMMetadataRef *elements,
+                                    unsigned numElements);
+  LLVMMetadataRef createDIArrayType(uint64_t sizeInBits, uint32_t alignInBits,
+                                    LLVMMetadataRef elementTy,
+                                    LLVMMetadataRef *subscripts,
+                                    unsigned numSubscripts);
+  LLVMMetadataRef createDIMemberType(LLVMMetadataRef scope, const char *name,
+                                     size_t nameLen, LLVMMetadataRef file,
+                                     unsigned lineNo, uint64_t sizeInBits,
+                                     uint32_t alignInBits,
+                                     uint64_t offsetInBits, LLVMDIFlags flags,
+                                     LLVMMetadataRef type);
+  /// Whether this libLLVM exposes the entry points needed to build a
+  /// DW_TAG_variant_part. They are C++ DIBuilder methods, so unlike everything
+  /// else here they are not guaranteed to be resolvable; callers have to check.
+  bool supportsDIVariantParts() const {
+    return fnCreateVariantPart && fnCreateVariantMemberType;
+  }
+  /// Whether anything built so far cannot survive a trip through LLVM 7
+  /// bitcode, so the module has to reach its consumer as text instead. See
+  /// createDIVariantPart.
+  bool requiresTextualSerialization() const { return usedDIVariantPart; }
+  /// DW_TAG_variant_part: a composite whose elements are the alternatives, and
+  /// whose discriminator names the member that says which one is live.
+  ///
+  /// LLVM 7 writes the discriminator to bitcode but its own reader never reads
+  /// it back, which leaves a variant part whose members carry discriminant
+  /// values while nothing says which member holds the tag. libnvvm segfaults
+  /// emitting DWARF for that, so a module containing one has to go as text.
+  LLVMMetadataRef createDIVariantPart(LLVMMetadataRef scope, const char *name,
+                                      size_t nameLen, LLVMMetadataRef file,
+                                      unsigned lineNo, uint64_t sizeInBits,
+                                      uint32_t alignInBits,
+                                      LLVMMetadataRef discriminator,
+                                      LLVMMetadataRef *elements,
+                                      unsigned numElements);
+  /// A member of a variant part, tagged with the discriminator value that
+  /// selects it. Emitted as a DW_TAG_member inside a DW_TAG_variant.
+  LLVMMetadataRef createDIVariantMemberType(
+      LLVMMetadataRef scope, const char *name, size_t nameLen,
+      LLVMMetadataRef file, unsigned lineNo, uint64_t sizeInBits,
+      uint32_t alignInBits, uint64_t offsetInBits, uint64_t discriminant,
+      unsigned discriminantBits, LLVMMetadataRef type);
+  LLVMMetadataRef createDISubrange(int64_t lowerBound, int64_t count);
+  /// Temporary forward declaration, used to break cycles while translating
+  /// self-referential composite types; RAUW'd once the real type exists.
+  LLVMMetadataRef createDIForwardDecl(unsigned tag, const char *name,
+                                      size_t nameLen, LLVMMetadataRef scope,
+                                      LLVMMetadataRef file, unsigned lineNo,
+                                      uint64_t sizeInBits,
+                                      uint32_t alignInBits);
+  void replaceMetadataAllUsesWith(LLVMMetadataRef temp,
+                                  LLVMMetadataRef replacement);
   LLVMMetadataRef createDIAutoVariable(LLVMMetadataRef scope, const char *name,
                                        size_t nameLen, LLVMMetadataRef file,
                                        unsigned lineNo, LLVMMetadataRef type,
                                        uint32_t alignInBits);
+  LLVMMetadataRef createDIParameterVariable(LLVMMetadataRef scope,
+                                            const char *name, size_t nameLen,
+                                            unsigned argNo,
+                                            LLVMMetadataRef file,
+                                            unsigned lineNo,
+                                            LLVMMetadataRef type);
   LLVMMetadataRef createDIExpression(int64_t *ops, size_t count);
   LLVMValueRef insertDbgDeclare(LLVMValueRef storage,
                                 LLVMMetadataRef varInfo,
@@ -255,6 +344,7 @@ private:
   LLVMContextRef ctx = nullptr;
   LLVMModuleRef module = nullptr;
   LLVMBuilderRef builder = nullptr;
+  bool usedDIVariantPart = false;
 
   // Function pointers — resolved from old libLLVM at load time.
   // Grouped by category; all set in resolveSymbols().
@@ -286,6 +376,9 @@ private:
   LLVM_FN(LLVMTypeRef, fnArrayType, LLVMTypeRef, unsigned)
   LLVM_FN(LLVMTypeRef, fnStructType, LLVMContextRef, LLVMTypeRef *, unsigned,
            LLVMBool)
+  LLVM_FN(LLVMTypeRef, fnStructCreateNamed, LLVMContextRef, const char *)
+  LLVM_FN(void, fnStructSetBody, LLVMTypeRef, LLVMTypeRef *, unsigned,
+           LLVMBool)
   LLVM_FN(LLVMTypeRef, fnFunctionType, LLVMTypeRef, LLVMTypeRef *, unsigned,
            LLVMBool)
   LLVM_FN(LLVMTypeRef, fnVectorType, LLVMTypeRef, unsigned)
@@ -308,6 +401,8 @@ private:
   // Builder
   LLVM_FN(LLVMBuilderRef, fnCreateBuilder, LLVMContextRef)
   LLVM_FN(void, fnPositionAtEnd, LLVMBuilderRef, LLVMBasicBlockRef)
+  LLVM_FN(void, fnPositionBefore, LLVMBuilderRef, LLVMValueRef)
+  LLVM_FN(LLVMValueRef, fnGetTerminator, LLVMBasicBlockRef)
   LLVM_FN(void, fnDisposeBuilder, LLVMBuilderRef)
 
   // Constants
@@ -317,6 +412,8 @@ private:
   LLVM_FN(LLVMValueRef, fnGetUndef, LLVMTypeRef)
   LLVM_FN(LLVMValueRef, fnConstStruct, LLVMContextRef, LLVMValueRef *,
            unsigned, LLVMBool)
+  LLVM_FN(LLVMValueRef, fnConstNamedStruct, LLVMTypeRef, LLVMValueRef *,
+           unsigned)
   LLVM_FN(LLVMValueRef, fnConstArray, LLVMTypeRef, LLVMValueRef *, unsigned)
   LLVM_FN(LLVMValueRef, fnConstVector, LLVMValueRef *, unsigned)
   LLVM_FN(LLVMValueRef, fnConstBitCast, LLVMValueRef, LLVMTypeRef)
@@ -338,6 +435,8 @@ private:
   using BinOpFn = LLVMValueRef (*)(LLVMBuilderRef, LLVMValueRef, LLVMValueRef,
                                    const char *);
   BinOpFn fnBuildAdd = nullptr, fnBuildSub = nullptr, fnBuildMul = nullptr;
+  BinOpFn fnBuildNSWAdd = nullptr, fnBuildNSWSub = nullptr, fnBuildNSWMul = nullptr;
+  BinOpFn fnBuildNUWAdd = nullptr, fnBuildNUWSub = nullptr, fnBuildNUWMul = nullptr;
   BinOpFn fnBuildSDiv = nullptr, fnBuildUDiv = nullptr;
   BinOpFn fnBuildSRem = nullptr, fnBuildURem = nullptr;
   BinOpFn fnBuildFAdd = nullptr, fnBuildFSub = nullptr;
@@ -370,6 +469,7 @@ private:
            LLVMValueRef *, unsigned, const char *)
   LLVM_FN(LLVMValueRef, fnBuildStructGEP, LLVMBuilderRef, LLVMValueRef,
            unsigned, const char *)
+  LLVM_FN(void, fnSetVolatile, LLVMValueRef, LLVMBool)
 
   // Atomics
   LLVM_FN(LLVMValueRef, fnBuildAtomicRMW, LLVMBuilderRef, LLVMAtomicRMWBinOp,
@@ -448,9 +548,58 @@ private:
   LLVM_FN(void, fnSetSubprogram, LLVMValueRef, LLVMMetadataRef)
   LLVM_FN(LLVMMetadataRef, fnDIBuilderCreateBasicType, LLVMDIBuilderRef,
            const char *, size_t, uint64_t, LLVMDWARFTypeEncoding)
+  LLVM_FN(LLVMMetadataRef, fnDIBuilderCreatePointerType, LLVMDIBuilderRef,
+           LLVMMetadataRef, uint64_t, uint32_t, unsigned, const char *, size_t)
+  LLVM_FN(LLVMMetadataRef, fnDIBuilderCreateStructType, LLVMDIBuilderRef,
+           LLVMMetadataRef, const char *, size_t, LLVMMetadataRef, unsigned,
+           uint64_t, uint32_t, LLVMDIFlags, LLVMMetadataRef, LLVMMetadataRef *,
+           unsigned, unsigned, LLVMMetadataRef, const char *, size_t)
+  LLVM_FN(LLVMMetadataRef, fnDIBuilderCreateUnionType, LLVMDIBuilderRef,
+           LLVMMetadataRef, const char *, size_t, LLVMMetadataRef, unsigned,
+           uint64_t, uint32_t, LLVMDIFlags, LLVMMetadataRef *, unsigned,
+           unsigned, const char *, size_t)
+  LLVM_FN(LLVMMetadataRef, fnDIBuilderCreateArrayType, LLVMDIBuilderRef,
+           uint64_t, uint32_t, LLVMMetadataRef, LLVMMetadataRef *, unsigned)
+  LLVM_FN(LLVMMetadataRef, fnDIBuilderCreateMemberType, LLVMDIBuilderRef,
+           LLVMMetadataRef, const char *, size_t, LLVMMetadataRef, unsigned,
+           uint64_t, uint32_t, uint64_t, LLVMDIFlags, LLVMMetadataRef)
+  LLVM_FN(LLVMMetadataRef, fnDIBuilderGetOrCreateSubrange, LLVMDIBuilderRef,
+           int64_t, int64_t)
+  LLVM_FN(LLVMMetadataRef, fnDIBuilderGetOrCreateArray, LLVMDIBuilderRef,
+           LLVMMetadataRef *, size_t)
+
+  // Variant parts have no LLVM 7 C API, so the two entry points below are the
+  // C++ DIBuilder methods, resolved by their mangled names out of the same
+  // library. Their by-value llvm::StringRef and llvm::DINodeArray arguments
+  // need stand-ins with the LLVM 7 layout: this file is compiled against a much
+  // newer LLVM, whose own definitions of those types need not still match.
+  // Both are trivially copyable, so the platform ABI passes them the same way
+  // it did when LLVM 7 compiled the callee.
+  struct LLVM7StringRef {
+    const char *data;
+    size_t length;
+  };
+  struct LLVM7DINodeArray {
+    const void *tuple; // llvm::MDTuple *
+  };
+  LLVM_FN(LLVMMetadataRef, fnCreateVariantPart, LLVMDIBuilderRef,
+           LLVMMetadataRef, LLVM7StringRef, LLVMMetadataRef, unsigned, uint64_t,
+           uint32_t, LLVMDIFlags, LLVMMetadataRef, LLVM7DINodeArray,
+           LLVM7StringRef)
+  LLVM_FN(LLVMMetadataRef, fnCreateVariantMemberType, LLVMDIBuilderRef,
+           LLVMMetadataRef, LLVM7StringRef, LLVMMetadataRef, unsigned, uint64_t,
+           uint32_t, uint64_t, LLVMValueRef, LLVMDIFlags, LLVMMetadataRef)
+  LLVM_FN(LLVMMetadataRef, fnDIBuilderCreateReplaceableCompositeType,
+           LLVMDIBuilderRef, unsigned, const char *, size_t, LLVMMetadataRef,
+           LLVMMetadataRef, unsigned, unsigned, uint64_t, uint32_t, LLVMDIFlags,
+           const char *, size_t)
+  LLVM_FN(void, fnMetadataReplaceAllUsesWith, LLVMMetadataRef, LLVMMetadataRef)
   LLVM_FN(LLVMMetadataRef, fnDIBuilderCreateAutoVariable, LLVMDIBuilderRef,
            LLVMMetadataRef, const char *, size_t, LLVMMetadataRef, unsigned,
            LLVMMetadataRef, LLVMBool, LLVMDIFlags, uint32_t)
+  LLVM_FN(LLVMMetadataRef, fnDIBuilderCreateParameterVariable, LLVMDIBuilderRef,
+           LLVMMetadataRef, const char *, size_t, unsigned, LLVMMetadataRef,
+           unsigned, LLVMMetadataRef, LLVMBool, LLVMDIFlags)
   LLVM_FN(LLVMMetadataRef, fnDIBuilderCreateExpression, LLVMDIBuilderRef,
            int64_t *, size_t)
   LLVM_FN(LLVMValueRef, fnDIBuilderInsertDeclareAtEnd, LLVMDIBuilderRef,

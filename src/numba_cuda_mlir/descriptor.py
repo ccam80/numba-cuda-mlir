@@ -7,6 +7,7 @@ import operator
 import sys
 import sysconfig
 import os
+import shutil
 import threading
 from functools import cached_property
 
@@ -20,14 +21,20 @@ from numba_cuda_mlir.errors import UserFacingInternalCompilerError
 from numba_cuda_mlir.logging import trace
 import inspect
 
+from cuda import pathfinder
 from numba_cuda_mlir import codegen
 from numba_cuda_mlir.decorators import mlir_jit
 from numba_cuda_mlir.numba_cuda.errors import normalize_kernel_dimensions
+from numba_cuda_mlir.numba_cuda.api_util import resolve_cuda_array_interface_dtype
 from numba_cuda_mlir.numba_cuda.core.errors import NumbaPerformanceWarning
 from numba_cuda_mlir.numba_cuda.core import config as cuda_config
 from numba_cuda_mlir.numba_cuda.cudadrv import driver as numba_cuda_driver
 from importlib.util import find_spec
-from numba_cuda_mlir.numba_cuda.core import errors, sigutils
+from numba_cuda_mlir.numba_cuda.core import errors, sigutils, targetconfig
+from numba_cuda_mlir.numba_cuda.typing.templates import (
+    _select_overload_dispatcher,
+    canonical_call_key,
+)
 from numba_cuda_mlir.numba_cuda import types
 from numba_cuda_mlir.numba_cuda.typing.typeof import typeof
 from numba_cuda_mlir.numba_cuda.cudadecl import registry as cuda_registry
@@ -74,11 +81,34 @@ import pstats
 _compile_arg_types = threading.local()
 _PY_GIL_DISABLED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 _DISPATCHER_STATE_BOOTSTRAP_LOCK = threading.Lock()
+_FIXED_SCALAR_CLASSES = frozenset(
+    (
+        bool,
+        float,
+        complex,
+        np.bool_,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.complex64,
+        np.complex128,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+    )
+)
 _DISPATCHER_STATE_ATTRS = (
     "_launch_config_lock",
     "_launch_lock",
     "_launch_config_overloads",
     "_launch_config_dispatchers",
+    "_dispatch_tokens",
+    "_next_dispatch_token",
     "_launch_config_generation",
     "_requires_launch_config",
     "_literal_arg_positions",
@@ -210,13 +240,16 @@ def _array_shape(arg):
 
 
 def _array_dtype(arg, ty=None):
+    cai = _cuda_array_interface(arg)
     dtype = getattr(arg, "dtype", None)
+    if cai is not None:
+        return resolve_cuda_array_interface_dtype(cai["typestr"], dtype)
+
+    if isinstance(dtype, np.dtype):
+        return dtype
+
     if dtype is not None:
         return np.dtype(dtype)
-
-    cai = _cuda_array_interface(arg)
-    if cai is not None:
-        return np.dtype(cai["typestr"])
 
     if isinstance(ty, types.Array):
         return numpy_support.as_dtype(ty.dtype)
@@ -297,8 +330,20 @@ def _array_readonly(arg, ty=None):
     return False
 
 
-def _array_cache_key(arg, ty):
+def _array_cache_key(arg, ty, *, runtime_type=None):
     """Return metadata that determines whether a cached array type is reusable."""
+    if _cuda_array_interface(arg) is None and hasattr(arg, "__dlpack__"):
+        # DLPack strides are element counts on the owner (e.g. torch), not
+        # necessarily bytes. Re-read the capsule's effective pointer too.
+        if runtime_type is None:
+            runtime_type = typeof(arg)
+        return (
+            runtime_type.dtype,
+            runtime_type.ndim,
+            runtime_type.layout,
+            not runtime_type.mutable,
+            runtime_type.aligned,
+        )
     dtype = _array_dtype(arg, ty)
     ndim = getattr(arg, "ndim", None)
     if ndim is None:
@@ -309,7 +354,16 @@ def _array_cache_key(arg, ty):
             ndim = len(shape)
     layout = _array_layout(arg, ty)
     readonly = _array_readonly(arg, ty)
-    return (dtype, ndim, layout, readonly)
+    from numba_cuda_mlir.array_storage import array_is_aligned
+
+    cai = _cuda_array_interface(arg)
+    interface = cai if cai is not None else getattr(arg, "__array_interface__", None)
+    aligned = (
+        array_is_aligned(dtype, interface["data"][0], _array_strides(arg))
+        if interface is not None
+        else ty.aligned
+    )
+    return (dtype, ndim, layout, readonly, aligned)
 
 
 def _raise_as_cuda_error(e):
@@ -420,6 +474,7 @@ class _ArgMarshaller:
         launch_config_generation=None,
         stream_ref=None,
         launch_stream=None,
+        dispatch_token_for=None,
     ):
         self._launcher = launcher
         self._callbacks = []
@@ -437,6 +492,7 @@ class _ArgMarshaller:
         self._launch_config_generation = launch_config_generation
         self._stream_ref = stream_ref
         self._launch_stream = launch_stream
+        self._dispatch_token_for = dispatch_token_for
         self._adjusted_launcher_key = None
         self._adjusted_launcher = None
         self._sig_cache = {}  # {type_key: (argtypes, fast_ok)}
@@ -725,6 +781,8 @@ class _ArgMarshaller:
                 _compile_arg_types.launch_config = active_launch_config
             elif hasattr(_compile_arg_types, "launch_config"):
                 delattr(_compile_arg_types, "launch_config")
+            if self._dispatch_token_for is not None:
+                return launcher(*launch_args, _dispatch_token=self._dispatch_token_for(argtypes))
             return launcher(*launch_args)
         except UserFacingInternalCompilerError as e:
             if os.environ.get("NUMBA_CUDA_MLIR_ICE_FULL_TB", "0").strip() == "1":
@@ -865,7 +923,12 @@ class _ArgMarshaller:
 
         if not has_ext:
             has_arrays = any(isinstance(ct, types.Array) for ct in coerced_types)
-            if all_pass_through and len(flat_args) == nargs and not has_arrays:
+            if (
+                all_pass_through
+                and len(flat_args) == nargs
+                and not has_arrays
+                and all(type(a) in _FIXED_SCALAR_CLASSES for a in args)
+            ):
                 self._sig_cache[type_key] = (list(coerced_types), True)
             else:
                 if type_key not in self._sig_cache:
@@ -873,11 +936,21 @@ class _ArgMarshaller:
 
                 # Only cache already-device array launches. Host arrays and
                 # wrappers need per-launch copy/copyback setup.
-                if has_arrays and all_pass_through:
+                if (
+                    has_arrays
+                    and all_pass_through
+                    and all(
+                        isinstance(ct, types.Array) or type(a) in _FIXED_SCALAR_CLASSES
+                        for a, ct in zip(args, coerced_types)
+                    )
+                ):
                     array_checks = []
                     for i, ct in enumerate(coerced_types):
                         if isinstance(ct, types.Array):
-                            array_checks.append((i, _array_cache_key(args[i], ct)))
+                            array_checks.append(
+                                (i, _array_cache_key(args[i], ct, runtime_type=argtypes[i]))
+                            )
+
                     array_checks = tuple(array_checks)
                     entries = self._array_sig_cache.setdefault(type_key, [])
                     if not any(checks == array_checks for _, checks in entries):
@@ -942,6 +1015,16 @@ def get_constant_args(py_func):
     # omit args not present in gpu module
     num_args = len(inspect.signature(py_func).parameters)
     return tuple([False] * num_args)
+
+
+def is_vendored_codegen(codegen):
+    """Whether *codegen* comes from the vendored numba-cuda frontend.
+
+    The vendored package is used for type inference only; its codegen follows
+    the llvmlite calling convention and is never run on the MLIR path.
+    """
+    module = getattr(codegen, "__module__", None) or ""
+    return module.startswith("numba_cuda_mlir.numba_cuda.")
 
 
 class MLIRTypingContext(typing.BaseContext):
@@ -1034,6 +1117,25 @@ class MLIRTypingContext(typing.BaseContext):
             import numba_cuda_mlir.type_defs.cupy_types  # noqa: F401
 
     _conflicts_filtered = False
+
+    def check_intrinsic_codegen(self, intrinsic, sig, codegen):
+        # A vendored intrinsic is usable only through an MLIR lowering registered
+        # for its handle and signature, found as MLIRLower._lookup_actual_function
+        # finds it.  Rejecting it here, rather than in lowering, lets typing move
+        # on to other templates: an upstream @overload built on such an intrinsic
+        # gives way to the native typing (issue #327).
+        if not is_vendored_codegen(codegen):
+            return
+        target = mlir_target.target_context
+        # Membership first: _defns is a defaultdict, and indexing a missing key
+        # would register an empty entry.
+        if intrinsic in target._defns:
+            try:
+                target.get_function(intrinsic, sig)
+                return
+            except NotImplementedError:
+                pass
+        raise errors.TypingError(f"{intrinsic!r} has no MLIR lowering for {sig}")
 
     def refresh(self):
         super().refresh()
@@ -1225,12 +1327,18 @@ class MLIRTargetContext(BaseContext):
             return
         self.load_additional_registries()
 
-    def get_overload_builder(self, fn, sig):
+    def get_overload_builder(self, fn, sig, call_arg_types=None, call_kw_types=None):
         """Return an MLIR builder for an overloaded function, or None.
 
         Searches the typing templates for an overload Dispatcher that
         can be compiled through numba_cuda_mlir's MLIR pipeline. For BoundFunction
         types, resolves the underlying overload function's templates.
+
+        *call_arg_types* and *call_kw_types* are the positional types and the
+        name-to-type mapping of the keywords the call site supplied.  ``sig``
+        alone cannot stand in for them: it holds the keyword types appended to
+        the positional ones with their names dropped, so the slot each one
+        belongs in is no longer recoverable from it.
         """
         if not isinstance(fn, types.Callable):
             return None
@@ -1243,35 +1351,55 @@ class MLIRTargetContext(BaseContext):
                 inner_fnty = self.typing_context.resolve_value_type(overload_func)
                 templates.extend(getattr(inner_fnty, "templates", []))
 
-        match_args = (sig.recvr, *sig.args) if sig.recvr else sig.args
+        cur_flags = targetconfig.ConfigStack.top_or_none()
 
-        for temp_cls in templates:
-            if not hasattr(temp_cls, "_impl_cache"):
-                continue
-            for cache_key, cache_value in temp_cls._impl_cache.items():
-                if cache_value is None or len(cache_key) != 4:
-                    continue
-                _, args, _, _ = cache_key
-                cache_args = tuple(args)
-                non_omitted_cache_args = tuple(
-                    arg
-                    for arg in cache_args
-                    if not isinstance(arg, (types.Omitted, types.NoneType))
-                )
-                non_omitted_match_args = tuple(
-                    arg
-                    for arg in match_args
-                    if not isinstance(arg, (types.Omitted, types.NoneType))
-                )
-                if cache_args == match_args or non_omitted_cache_args == non_omitted_match_args:
-                    disp, _ = cache_value
-                    if hasattr(disp, "py_func"):
+        # The call as it was written.  Keeping the keywords named, rather than
+        # appended to the positional types the way `sig` carries them, is what
+        # lets both sides of the comparison below be put in one canonical order
+        # instead of being compared in several speculative arrangements.
+        if call_arg_types is None:
+            call_args = tuple(sig.args)
+            call_kws = {}
+        else:
+            call_args = tuple(call_arg_types)
+            call_kws = dict(call_kw_types or {})
+        if sig.recvr:
+            call_args = (sig.recvr, *call_args)
 
-                        def builder(mlir_lower, target, args, kws, _disp=disp):
-                            mlir_lower.lower_overload_call(target, _disp, args, kws)
+        wanted_by_impl = {}
 
-                        return builder
-        return None
+        def wanted(py_func):
+            """The keys this call would be cached under, most literal first.
+
+            A template typed against a literal records that literal, so an entry
+            keyed on one must only be taken by a call that still carries it.
+            The call is therefore the only side that gets unliteral'd: dropping
+            the literal from the entry as well would let an ``int64`` call take
+            an entry built for a specific constant.
+            """
+            if py_func not in wanted_by_impl:
+                key = canonical_call_key(py_func, call_args, call_kws)
+                forms = ()
+                if key is not None:
+                    forms = (key, tuple(types.unliteral(a) for a in key))
+                wanted_by_impl[py_func] = forms
+            return wanted_by_impl[py_func]
+
+        def entry_matches(py_func, entry_args, entry_kws):
+            # Both the call and the cache entry are laid out in the order the
+            # implementation declares its parameters, so one equality settles
+            # keyword order, omitted defaults, and whether a ``*args`` bundle
+            # arrived collected or spread.
+            return canonical_call_key(py_func, tuple(entry_args), entry_kws) in wanted(py_func)
+
+        disp = _select_overload_dispatcher(templates, entry_matches, cur_flags)
+        if disp is None:
+            return None
+
+        def builder(mlir_lower, target, args, kws, _disp=disp):
+            mlir_lower.lower_overload_call(target, _disp, args, kws)
+
+        return builder
 
     def get_value_type(self, *args):
         return super().get_value_type(*args)
@@ -1293,7 +1421,6 @@ class MLIRTargetContext(BaseContext):
 
         # Lookup specific setattr implementation for this type and attribute
         overloads = self._setattrs[attr]
-        self._filter_numba_lowerings(overloads)
         try:
             return wrap_setattr(overloads.find((typ, valty)))
         except errors.NumbaNotImplementedError:
@@ -1301,19 +1428,12 @@ class MLIRTargetContext(BaseContext):
 
         # Lookup generic setattr implementation for this type
         overloads = self._setattrs[None]
-        self._filter_numba_lowerings(overloads)
         try:
             return wrap_setattr(overloads.find((typ, valty)))
         except errors.NumbaNotImplementedError:
             pass
 
         raise NotImplementedError("No definition for lowering %s.%s = %s" % (typ, attr, valty))
-
-    def _filter_numba_lowerings(self, overloads):
-        filtered_versions = list(
-            filter(lambda x: x[1].__module__.split(".")[0] != "numba", overloads.versions)
-        )
-        overloads.versions = type(overloads.versions)(filtered_versions)
 
     def _find_module_getattr_by_name(self, typ, attr):
         """
@@ -1419,8 +1539,6 @@ class MLIRTargetContext(BaseContext):
 
         # Lookup specific getattr implementation for this type and attribute
         overloads = self._getattrs[attr]
-        # Remove lowerings from upstream numba
-        self._filter_numba_lowerings(overloads)
         try:
             return overloads.find((typ,))
         except errors.NumbaNotImplementedError:
@@ -1436,8 +1554,6 @@ class MLIRTargetContext(BaseContext):
 
         # Lookup generic getattr implementation for this type
         overloads = self._getattrs[None]
-        # Remove lowerings from upstream numba
-        self._filter_numba_lowerings(overloads)
         try:
             return overloads.find((typ,))
         except errors.NumbaNotImplementedError:
@@ -1461,66 +1577,73 @@ class MLIRTarget(TargetDescriptor):
         self._typingctx_initialized = False
         self._targetctx_initialized = False
         self._initializing = False
+        self._initialization_lock = threading.RLock()
         super().__init__(name)
 
     @property
     def typing_context(self):
         if self._typingctx is None:
-            self._typingctx = MLIRTypingContext()
+            with self._initialization_lock:
+                if self._typingctx is None:
+                    self._typingctx = MLIRTypingContext()
         return self._typingctx
 
     @property
     def target_context(self):
         if self._targetctx is None:
-            # Ensure typing context is initialized before target context.
-            self._targetctx = MLIRTargetContext(self.typing_context)
+            with self._initialization_lock:
+                if self._targetctx is None:
+                    # Keep the target bound to the canonical typing context.
+                    self._targetctx = MLIRTargetContext(self.typing_context)
         return self._targetctx
 
     def ensure_initialized(self):
         if self._typingctx_initialized and self._targetctx_initialized:
             return
-        if self._initializing:
-            return
+        with self._initialization_lock:
+            if self._typingctx_initialized and self._targetctx_initialized:
+                return
+            if self._initializing:
+                return
 
-        self._initializing = True
-        try:
-            if not self._typingctx_initialized:
-                try:
-                    self.typing_context.refresh()
-                except Exception:
-                    self._typingctx_initialized = False
-                    raise
-                else:
-                    self._typingctx_initialized = True
+            self._initializing = True
+            try:
+                if not self._typingctx_initialized:
+                    try:
+                        self.typing_context.refresh()
+                    except Exception:
+                        self._typingctx_initialized = False
+                        raise
 
-            if not self._targetctx_initialized:
-                try:
-                    self.target_context.refresh()
-                except Exception:
-                    self._targetctx_initialized = False
-                    raise
-                else:
-                    self._targetctx_initialized = True
+                if not self._targetctx_initialized:
+                    try:
+                        self.target_context.refresh()
+                    except Exception:
+                        self._targetctx_initialized = False
+                        raise
 
-            from numba_cuda_mlir.numba_cuda.typing.templates import builtin_registry
+                from numba_cuda_mlir.numba_cuda.typing.templates import builtin_registry
 
-            self.typing_context.install_registry(builtin_registry)
-        finally:
-            self._initializing = False
+                self.typing_context.install_registry(builtin_registry)
+                self._typingctx_initialized = True
+                self._targetctx_initialized = True
+            finally:
+                self._initializing = False
 
     def refresh_registries(self, *, typing=True, target=True):
-        if self._initializing:
-            return
-        self._initializing = True
-        try:
-            if typing:
-                self.typing_context.refresh()
-                self._typingctx_initialized = True
-            if target:
-                self.target_context.refresh()
-                self._targetctx_initialized = True
-        finally:
-            self._initializing = False
+        with self._initialization_lock:
+            if self._initializing:
+                return
+            self._initializing = True
+            try:
+                if typing:
+                    self.typing_context.refresh()
+                    self._typingctx_initialized = True
+                if target:
+                    self.target_context.refresh()
+                    self._targetctx_initialized = True
+            finally:
+                self._initializing = False
 
 
 mlir_target = MLIRTarget("numba_cuda_mlir")
@@ -1574,6 +1697,16 @@ class MLIRDispatcherType(types.Dispatcher):
         return []
 
 
+class _CompiledKernelResult(tuple):
+    """Keep the compiler's three-value result, with native launch metadata."""
+
+    def __new__(cls, cubin, name, cooperative, array_abi, has_runtime_sized_shared_memory):
+        result = super().__new__(cls, (cubin, name, cooperative))
+        result.array_abi = array_abi
+        result.has_runtime_sized_shared_memory = has_runtime_sized_shared_memory
+        return result
+
+
 class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
     _fold_args = False
     targetdescr = mlir_target
@@ -1604,6 +1737,8 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         # recompile() invalidates old launch-config generations.
         self._launch_config_overloads = {}
         self._launch_config_dispatchers = collections.OrderedDict()
+        self._dispatch_tokens = {}
+        self._next_dispatch_token = 1
         self._launch_config_generation = 0
         self._requires_launch_config = False
         self._literal_arg_positions = frozenset()
@@ -1641,6 +1776,18 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
     @property
     def _numba_type_(self):
         return MLIRDispatcherType(self)
+
+    def _dispatch_token_for(self, argtypes):
+        """Distinguish frontend signatures erased by native argument packing."""
+        self._ensure_dispatcher_state()
+        with self._launch_config_lock:
+            key = tuple(argtypes)
+            token = self._dispatch_tokens.get(key)
+            if token is None:
+                token = self._next_dispatch_token
+                self._next_dispatch_token += 1
+                self._dispatch_tokens[key] = token
+            return token
 
     def _new_kernel_dispatcher(self):
         # Only debug kernels pay the per-launch device-side error readback
@@ -1864,6 +2011,9 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 self._launch_config_overloads = {}
             if not hasattr(self, "_launch_config_dispatchers"):
                 self._launch_config_dispatchers = collections.OrderedDict()
+            if not hasattr(self, "_dispatch_tokens"):
+                self._dispatch_tokens = {}
+                self._next_dispatch_token = 1
             if not hasattr(self, "_launch_config_generation"):
                 self._launch_config_generation = 0
             if not hasattr(self, "_requires_launch_config"):
@@ -2062,6 +2212,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             launch_config_generation=launch_config_generation,
             stream_ref=stream_ref,
             launch_stream=launch_stream,
+            dispatch_token_for=self._dispatch_token_for,
         )
 
     def _reduce_states(self):
@@ -2341,7 +2492,9 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         if launch_key is not None:
             argtypes, launch_config_key = launch_key
             with self._launch_config_lock:
-                found = self._find_launch_config_overload_locked(argtypes, launch_config_key)
+                found = self._find_launch_config_overload_locked(
+                    argtypes, launch_config_key, allow_compatible=True
+                )
                 if found is not None:
                     return found
             raise KeyError(f"No launch-config overload found for signature {sig}")
@@ -2422,11 +2575,24 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             overloads[LaunchConfigInspectableKey(sig_args, launch_config_key)] = cres
         return overloads
 
-    def inspect_llvm(self, sig=None):
-        raise NotImplementedError(
-            "inspect_llvm is not supported. "
-            "Use inspect_mlir() to inspect the MLIR module or inspect_asm() to inspect the PTX."
-        )
+    def inspect_llvm(self, signature=None):
+        """Get architecture-natural LLVM IR.
+
+        With no signature, launch-specialized entries are keyed by
+        LaunchConfigInspectableKey and generic entries keep their argtypes tuple.
+        """
+        if signature is None:
+            return {sig: self.inspect_llvm(sig) for sig in self._inspectable_overloads()}
+        cres = self._find_overload(signature)
+        llvmir = cres.metadata.get("llvmir")
+        if llvmir is not None:
+            return llvmir
+
+        from numba_cuda_mlir.mlir_optimization import get_llvmir
+
+        llvmir = get_llvmir(cres)
+        cres.metadata["llvmir"] = llvmir
+        return llvmir
 
     def inspect_asm(self, signature=None):
         """Get generated PTX.
@@ -2518,7 +2684,11 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             return True
         # Allow array type compatibility (matching dtype and ndim)
         if isinstance(sig_arg, types.Array) and isinstance(runtime_type, types.Array):
-            return sig_arg.dtype == runtime_type.dtype and sig_arg.ndim == runtime_type.ndim
+            return (
+                sig_arg.dtype == runtime_type.dtype
+                and sig_arg.ndim == runtime_type.ndim
+                and sig_arg.aligned == runtime_type.aligned
+            )
         # Recursively check Tuple element compatibility
         if isinstance(sig_arg, types.BaseTuple) and isinstance(runtime_type, types.BaseTuple):
             if len(sig_arg) == len(runtime_type):
@@ -2550,6 +2720,8 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             if sig_arg.ndim != runtime_type.ndim:
                 return None
             if sig_arg.dtype != runtime_type.dtype:
+                return None
+            if sig_arg.aligned and not runtime_type.aligned:
                 return None
             return (0, 0, 0)
         if isinstance(sig_arg, types.CPointer) and isinstance(runtime_type, types.Integer):
@@ -2637,6 +2809,8 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         exact = self.overloads.get(argtypes)
         if exact is not None:
             return exact
+        if self._can_compile:
+            return None
         for sig_args, cres in self.overloads.items():
             if len(sig_args) == len(argtypes) and all(
                 self._can_reuse_overload(s, r) for s, r in zip(sig_args, argtypes)
@@ -2809,12 +2983,16 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 if cb not in self._module_teardown_callbacks:
                     self._module_teardown_callbacks.append(cb)
 
-    def _find_launch_config_overload_locked(self, argtypes, launch_config_key):
+    def _find_launch_config_overload_locked(
+        self, argtypes, launch_config_key, *, allow_compatible=False
+    ):
         # Exact hits are O(1). Compatible fallback scans the bounded launch
         # overload table to preserve existing overload-reuse semantics.
         exact = self._launch_config_overloads.get((argtypes, launch_config_key))
         if exact is not None:
             return exact
+        if self._can_compile and not allow_compatible:
+            return None
         reusable = None
         for (sig_args, key), cres in self._launch_config_overloads.items():
             if (
@@ -2872,10 +3050,25 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
 
     def _compile(self, args):
         with global_compiler_lock:
-            cubin, func_name, cooperative = self._compile_impl(args)
-            if self._module_setup_callbacks or self._module_teardown_callbacks:
-                return (cubin, func_name, cooperative, self._make_post_load_hook())
-            return (cubin, func_name, cooperative)
+            result = self._compile_impl(args)
+            cubin, func_name, cooperative = result
+            array_abi = getattr(result, "array_abi", ())
+            has_runtime_sized_shared_memory = getattr(
+                result, "has_runtime_sized_shared_memory", False
+            )
+            post_load = (
+                self._make_post_load_hook()
+                if (self._module_setup_callbacks or self._module_teardown_callbacks)
+                else None
+            )
+            return (
+                cubin,
+                func_name,
+                cooperative,
+                post_load,
+                array_abi,
+                has_runtime_sized_shared_memory,
+            )
 
     def _compile_impl(
         self,
@@ -2937,10 +3130,26 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                 active_launch_config_generation = self._launch_config_generation
 
         def _result(cres):
-            return (
+            from numba_cuda_mlir.array_storage import ArrayStorageLayout
+
+            def arrays(ty):
+                if isinstance(ty, types.Array):
+                    yield ArrayStorageLayout(ty)
+                elif isinstance(ty, types.BaseTuple):
+                    for elem in ty:
+                        yield from arrays(elem)
+
+            array_abi = tuple(
+                (layout.unit_bytes, layout.alignment)
+                for ty in getattr(getattr(cres, "signature", None), "args", argtypes)
+                for layout in arrays(ty)
+            )
+            return _CompiledKernelResult(
                 cres.metadata["cubin"],
                 cres.metadata["func_name"],
                 cres.metadata.get("use_cooperative", False),
+                array_abi,
+                cres.metadata.get("has_runtime_sized_shared_memory", False),
             )
 
         if active_launch_config_key is not None:
@@ -2956,11 +3165,9 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
                     self._launch_config_cache_hits[(argtypes, active_launch_config_key)] += 1
                     return _result(reusable)
         elif self.overloads:
-            for sig_args, cres in tuple(self.overloads.items()):
-                if len(sig_args) == len(argtypes) and all(
-                    self._can_reuse_overload(s, r) for s, r in zip(sig_args, argtypes)
-                ):
-                    return _result(cres)
+            reusable = self._compile_result_for(argtypes, None)
+            if reusable is not None:
+                return _result(reusable)
 
         if not self._can_compile:
             if active_launch_config_key is not None:
@@ -3252,7 +3459,7 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         sig = typing.signature(return_type, *args)
         return self.compile(sig)
 
-    def _compile_device_callee(self, sig):
+    def _compile_device_callee(self, sig, abi_name=None):
         """Compile enough of a device function to inline/link it into a kernel.
 
         Device callees are cloned from their MLIR into the parent module, so
@@ -3265,7 +3472,9 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         argtypes, return_type = sigutils.normalize_signature(sig)
 
         if argtypes in self.overloads:
-            return self.overloads[argtypes]
+            cached = self.overloads[argtypes]
+            if abi_name is None or cached.metadata.get("device_callee_abi_name") == abi_name:
+                return cached
 
         self._resolve_target_options()
         self._cache_misses[argtypes] += 1
@@ -3273,12 +3482,18 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self._is_compiling = True
         try:
             with self._compile_profiler():
+                targetoptions = self.targetoptions.copy()
+                if abi_name is not None:
+                    abi_info = dict(targetoptions.get("abi_info") or {})
+                    abi_info["abi_name"] = abi_name
+                    targetoptions["abi_info"] = abi_info
                 cres = mlir_compiler.compile_mlir(
                     self.py_func,
                     return_type,
                     argtypes,
-                    targetoptions=self.targetoptions,
+                    targetoptions=targetoptions,
                 )
+                cres.metadata["device_callee_abi_name"] = abi_name
 
             cres.target_context.insert_user_function(cres.entry_point, cres.fndesc, [cres.library])
         except _RequireLaunchConfig:
@@ -3300,18 +3515,18 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         self.overloads[argtypes] = wrapped
         return wrapped
 
-    def _compile_as_device_callee(self, sig):
+    def _compile_as_device_callee(self, sig, abi_name=None):
         """Compile this dispatcher through the lightweight device-callee path."""
         opts = self.targetoptions.copy()
         opts["device"] = True
         opts["lto"] = False
         if self.targetoptions.get("device", False):
             self.targetoptions.update(opts)
-            return self._compile_device_callee(sig)
+            return self._compile_device_callee(sig, abi_name=abi_name)
 
         if not hasattr(self, "_device_dispatcher") or self._device_dispatcher.targetoptions != opts:
             self._device_dispatcher = MLIRDispatcher(self.py_func, targetoptions=opts)
-        cres = self._device_dispatcher._compile_device_callee(sig)
+        cres = self._device_dispatcher._compile_device_callee(sig, abi_name=abi_name)
         argtypes, _ = sigutils.normalize_signature(sig)
         if argtypes not in self.overloads:
             self.overloads[argtypes] = cres
@@ -3439,21 +3654,28 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
         if cubin is None:
             raise RuntimeError("No cubin available for disassembly")
 
-        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
-            f.write(cubin)
-            f.flush()
-            try:
-                cp = subprocess.run(
-                    ["nvdisasm", "-gi", f.name],
-                    check=True,
-                    capture_output=True,
-                )
-            except FileNotFoundError as e:
-                raise RuntimeError(
-                    "nvdisasm has not been found. You may need "
-                    "to install the CUDA toolkit and ensure that "
-                    "it is available on your PATH.\n"
-                ) from e
+        nvdisasm_path = pathfinder.find_nvidia_binary_utility("nvdisasm") or shutil.which(
+            "nvdisasm"
+        )
+        if nvdisasm_path is None:
+            raise RuntimeError(
+                "nvdisasm has not been found. It is included with the CUDA "
+                "toolkit: install the toolkit on your system or, for CUDA 13 "
+                "and newer, install a Python-packaged toolkit in this environment "
+                "(for example cuda-toolkit with the nvdisasm extra). "
+                "The Python-packaged nvdisasm is not available for CUDA 12.\n"
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cubin_path = os.path.join(tmpdir, "module.cubin")
+            # Close the file before nvdisasm opens it, including on Windows.
+            with open(cubin_path, "wb") as f:
+                f.write(cubin)
+            cp = subprocess.run(
+                [nvdisasm_path, "-gi", cubin_path],
+                check=True,
+                capture_output=True,
+            )
             return cp.stdout.decode("utf-8")
 
     def compile_device(self, sig):
@@ -3521,6 +3743,9 @@ class MLIRDispatcher(Dispatcher, serialize.ReduceMixin):
             self._retain_old_dispatcher(self._c)
             self._launch_config_generation += 1
             self._launch_config_overloads.clear()
+            # Retained launchers can still hold kernels keyed by old tokens.
+            # Clear signatures, but never recycle their integer identities.
+            self._dispatch_tokens.clear()
             old_launch_config_dispatchers = list(self._launch_config_dispatchers.values())
             self._launch_config_dispatchers = collections.OrderedDict()
             for dispatcher in old_launch_config_dispatchers:

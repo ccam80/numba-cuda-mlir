@@ -44,12 +44,27 @@ LLVM70IRBuilder::~LLVM70IRBuilder() {
 // Symbol resolution — one big block so failures are caught early
 //===----------------------------------------------------------------------===//
 
+// The bundled LLVM 7 library exports only the functions listed in
+// ../llvm7-exports.txt, and on Linux also those in
+// ../llvm7-exports-itanium.txt; add new ones there too.
+
 #define RESOLVE(FIELD, SYM)                                                    \
   do {                                                                         \
     auto r = loader->resolve<decltype(FIELD)>(SYM);                            \
     if (!r)                                                                    \
       return r.takeError();                                                    \
     FIELD = *r;                                                                \
+  } while (0)
+
+/// Leaves FIELD null when SYM is missing, for symbols this library can work
+/// without. Whoever reads FIELD decides what to do when it is null.
+#define RESOLVE_OPTIONAL(FIELD, SYM)                                           \
+  do {                                                                         \
+    auto r = loader->resolve<decltype(FIELD)>(SYM);                            \
+    if (r)                                                                     \
+      FIELD = *r;                                                              \
+    else                                                                       \
+      llvm::consumeError(r.takeError());                                       \
   } while (0)
 
 llvm::Error LLVM70IRBuilder::resolveSymbols() {
@@ -77,6 +92,8 @@ llvm::Error LLVM70IRBuilder::resolveSymbols() {
   RESOLVE(fnPointerType, "LLVMPointerType");
   RESOLVE(fnArrayType, "LLVMArrayType");
   RESOLVE(fnStructType, "LLVMStructTypeInContext");
+  RESOLVE(fnStructCreateNamed, "LLVMStructCreateNamed");
+  RESOLVE(fnStructSetBody, "LLVMStructSetBody");
   RESOLVE(fnFunctionType, "LLVMFunctionType");
   RESOLVE(fnVectorType, "LLVMVectorType");
 
@@ -96,6 +113,8 @@ llvm::Error LLVM70IRBuilder::resolveSymbols() {
   // Builder
   RESOLVE(fnCreateBuilder, "LLVMCreateBuilderInContext");
   RESOLVE(fnPositionAtEnd, "LLVMPositionBuilderAtEnd");
+  RESOLVE(fnPositionBefore, "LLVMPositionBuilderBefore");
+  RESOLVE(fnGetTerminator, "LLVMGetBasicBlockTerminator");
   RESOLVE(fnDisposeBuilder, "LLVMDisposeBuilder");
 
   // Constants
@@ -104,6 +123,7 @@ llvm::Error LLVM70IRBuilder::resolveSymbols() {
   RESOLVE(fnConstNull, "LLVMConstNull");
   RESOLVE(fnGetUndef, "LLVMGetUndef");
   RESOLVE(fnConstStruct, "LLVMConstStructInContext");
+  RESOLVE(fnConstNamedStruct, "LLVMConstNamedStruct");
   RESOLVE(fnConstArray, "LLVMConstArray");
   RESOLVE(fnConstVector, "LLVMConstVector");
   RESOLVE(fnConstBitCast, "LLVMConstBitCast");
@@ -121,8 +141,14 @@ llvm::Error LLVM70IRBuilder::resolveSymbols() {
 
   // Arithmetic
   RESOLVE(fnBuildAdd, "LLVMBuildAdd");
+  RESOLVE(fnBuildNSWAdd, "LLVMBuildNSWAdd");
+  RESOLVE(fnBuildNUWAdd, "LLVMBuildNUWAdd");
   RESOLVE(fnBuildSub, "LLVMBuildSub");
+  RESOLVE(fnBuildNSWSub, "LLVMBuildNSWSub");
+  RESOLVE(fnBuildNUWSub, "LLVMBuildNUWSub");
   RESOLVE(fnBuildMul, "LLVMBuildMul");
+  RESOLVE(fnBuildNSWMul, "LLVMBuildNSWMul");
+  RESOLVE(fnBuildNUWMul, "LLVMBuildNUWMul");
   RESOLVE(fnBuildSDiv, "LLVMBuildSDiv");
   RESOLVE(fnBuildUDiv, "LLVMBuildUDiv");
   RESOLVE(fnBuildSRem, "LLVMBuildSRem");
@@ -154,6 +180,7 @@ llvm::Error LLVM70IRBuilder::resolveSymbols() {
   RESOLVE(fnBuildGEP, "LLVMBuildGEP");
   RESOLVE(fnBuildInBoundsGEP, "LLVMBuildInBoundsGEP");
   RESOLVE(fnBuildStructGEP, "LLVMBuildStructGEP");
+  RESOLVE(fnSetVolatile, "LLVMSetVolatile");
 
   // Atomics
   RESOLVE(fnBuildAtomicRMW, "LLVMBuildAtomicRMW");
@@ -213,7 +240,31 @@ llvm::Error LLVM70IRBuilder::resolveSymbols() {
   RESOLVE(fnMetadataAsValue, "LLVMMetadataAsValue");
   RESOLVE(fnSetSubprogram, "LLVMSetSubprogram");
   RESOLVE(fnDIBuilderCreateBasicType, "LLVMDIBuilderCreateBasicType");
+  RESOLVE(fnDIBuilderCreatePointerType, "LLVMDIBuilderCreatePointerType");
+  RESOLVE(fnDIBuilderCreateStructType, "LLVMDIBuilderCreateStructType");
+  RESOLVE(fnDIBuilderCreateUnionType, "LLVMDIBuilderCreateUnionType");
+  RESOLVE(fnDIBuilderCreateArrayType, "LLVMDIBuilderCreateArrayType");
+  RESOLVE(fnDIBuilderCreateMemberType, "LLVMDIBuilderCreateMemberType");
+  RESOLVE(fnDIBuilderGetOrCreateSubrange, "LLVMDIBuilderGetOrCreateSubrange");
+  RESOLVE(fnDIBuilderGetOrCreateArray, "LLVMDIBuilderGetOrCreateArray");
+  // Optional: absent from LLVM builds that export no C++ symbols, and mangled
+  // for the Itanium ABI. Callers degrade to omitting the variant part.
+  RESOLVE_OPTIONAL(
+      fnCreateVariantPart,
+      "_ZN4llvm9DIBuilder17createVariantPartEPNS_7DIScopeENS_9StringRefEPNS_"
+      "6DIFileEjmjNS_6DINode7DIFlagsEPNS_13DIDerivedTypeENS_"
+      "24MDTupleTypedArrayWrapperIS6_EES3_");
+  RESOLVE_OPTIONAL(
+      fnCreateVariantMemberType,
+      "_ZN4llvm9DIBuilder23createVariantMemberTypeEPNS_7DIScopeENS_"
+      "9StringRefEPNS_6DIFileEjmjmPNS_8ConstantENS_6DINode7DIFlagsEPNS_"
+      "6DITypeE");
+  RESOLVE(fnDIBuilderCreateReplaceableCompositeType,
+          "LLVMDIBuilderCreateReplaceableCompositeType");
+  RESOLVE(fnMetadataReplaceAllUsesWith, "LLVMMetadataReplaceAllUsesWith");
   RESOLVE(fnDIBuilderCreateAutoVariable, "LLVMDIBuilderCreateAutoVariable");
+  RESOLVE(fnDIBuilderCreateParameterVariable,
+          "LLVMDIBuilderCreateParameterVariable");
   RESOLVE(fnDIBuilderCreateExpression, "LLVMDIBuilderCreateExpression");
   RESOLVE(fnDIBuilderInsertDeclareAtEnd, "LLVMDIBuilderInsertDeclareAtEnd");
   RESOLVE(fnDIBuilderInsertDbgValueAtEnd, "LLVMDIBuilderInsertDbgValueAtEnd");
@@ -267,6 +318,13 @@ LLVMTypeRef LLVM70IRBuilder::arrayTy(LLVMTypeRef e, unsigned n) {
 LLVMTypeRef LLVM70IRBuilder::structTy(LLVMTypeRef *e, unsigned n, bool p) {
   return fnStructType(ctx, e, n, p);
 }
+LLVMTypeRef LLVM70IRBuilder::namedStructTy(const char *name) {
+  return fnStructCreateNamed(ctx, name);
+}
+void LLVM70IRBuilder::setStructBody(LLVMTypeRef st, LLVMTypeRef *e, unsigned n,
+                                    bool p) {
+  fnStructSetBody(st, e, n, p);
+}
 LLVMTypeRef LLVM70IRBuilder::funcTy(LLVMTypeRef r, LLVMTypeRef *p, unsigned n,
                                    bool v) {
   return fnFunctionType(r, p, n, v);
@@ -305,6 +363,12 @@ LLVMBasicBlockRef LLVM70IRBuilder::appendBB(LLVMValueRef fn, const char *name) {
 void LLVM70IRBuilder::positionAtEnd(LLVMBasicBlockRef bb) {
   fnPositionAtEnd(builder, bb);
 }
+void LLVM70IRBuilder::positionBefore(LLVMValueRef inst) {
+  fnPositionBefore(builder, inst);
+}
+LLVMValueRef LLVM70IRBuilder::getTerminator(LLVMBasicBlockRef bb) {
+  return fnGetTerminator(bb);
+}
 LLVMBasicBlockRef LLVM70IRBuilder::getInsertBlock() {
   return fnGetInsertBlock(builder);
 }
@@ -326,6 +390,10 @@ LLVMValueRef LLVM70IRBuilder::getUndef(LLVMTypeRef ty) {
 LLVMValueRef LLVM70IRBuilder::constStruct(LLVMValueRef *v, unsigned n,
                                          bool p) {
   return fnConstStruct(ctx, v, n, p);
+}
+LLVMValueRef LLVM70IRBuilder::constNamedStruct(LLVMTypeRef st, LLVMValueRef *v,
+                                               unsigned n) {
+  return fnConstNamedStruct(st, v, n);
 }
 LLVMValueRef LLVM70IRBuilder::constArray(LLVMTypeRef e, LLVMValueRef *v,
                                         unsigned n) {
@@ -375,13 +443,37 @@ LLVMValueRef LLVM70IRBuilder::buildAdd(LLVMValueRef l, LLVMValueRef r,
                                       const char *n) {
   return fnBuildAdd(builder, l, r, n);
 }
+LLVMValueRef LLVM70IRBuilder::buildNSWAdd(LLVMValueRef l, LLVMValueRef r,
+                                          const char *n) {
+  return fnBuildNSWAdd(builder, l, r, n);
+}
+LLVMValueRef LLVM70IRBuilder::buildNUWAdd(LLVMValueRef l, LLVMValueRef r,
+                                          const char *n) {
+  return fnBuildNUWAdd(builder, l, r, n);
+}
 LLVMValueRef LLVM70IRBuilder::buildSub(LLVMValueRef l, LLVMValueRef r,
                                       const char *n) {
   return fnBuildSub(builder, l, r, n);
 }
+LLVMValueRef LLVM70IRBuilder::buildNSWSub(LLVMValueRef l, LLVMValueRef r,
+                                          const char *n) {
+  return fnBuildNSWSub(builder, l, r, n);
+}
+LLVMValueRef LLVM70IRBuilder::buildNUWSub(LLVMValueRef l, LLVMValueRef r,
+                                          const char *n) {
+  return fnBuildNUWSub(builder, l, r, n);
+}
 LLVMValueRef LLVM70IRBuilder::buildMul(LLVMValueRef l, LLVMValueRef r,
                                       const char *n) {
   return fnBuildMul(builder, l, r, n);
+}
+LLVMValueRef LLVM70IRBuilder::buildNSWMul(LLVMValueRef l, LLVMValueRef r,
+                                          const char *n) {
+  return fnBuildNSWMul(builder, l, r, n);
+}
+LLVMValueRef LLVM70IRBuilder::buildNUWMul(LLVMValueRef l, LLVMValueRef r,
+                                          const char *n) {
+  return fnBuildNUWMul(builder, l, r, n);
 }
 LLVMValueRef LLVM70IRBuilder::buildSDiv(LLVMValueRef l, LLVMValueRef r,
                                        const char *n) {
@@ -470,6 +562,10 @@ LLVMValueRef LLVM70IRBuilder::buildArrayAlloca(LLVMTypeRef ty,
 }
 LLVMValueRef LLVM70IRBuilder::buildLoad(LLVMValueRef ptr, const char *n) {
   return fnBuildLoad(builder, ptr, n);
+}
+void LLVM70IRBuilder::setVolatile(LLVMValueRef memAccessInst,
+                                  bool isVolatile) {
+  fnSetVolatile(memAccessInst, isVolatile ? 1 : 0);
 }
 LLVMValueRef LLVM70IRBuilder::buildStore(LLVMValueRef val, LLVMValueRef ptr) {
   return fnBuildStore(builder, val, ptr);
@@ -653,7 +749,8 @@ LLVMMetadataRef LLVM70IRBuilder::createDIFile(const char *filename,
 }
 LLVMMetadataRef LLVM70IRBuilder::createDICompileUnit(LLVMMetadataRef file,
                                                      bool fullDebug) {
-  // DebugDirectivesOnly (3) emits .file/.loc without .target ..., debug
+  // LLVM 7 accepts DebugDirectivesOnly (3), but its IR printer leaves the
+  // emission-kind name empty.
   auto emissionKind = fullDebug ? LLVMDWARFEmissionFull
                                 : static_cast<LLVMDWARFEmissionKind>(3);
   return fnDIBuilderCreateCompileUnit(
@@ -668,14 +765,13 @@ LLVM70IRBuilder::createDISubroutineType(LLVMMetadataRef file) {
   return fnDIBuilderCreateSubroutineType(diBuilder, file, nullptr, 0,
                                          LLVMDIFlagZero);
 }
-LLVMMetadataRef LLVM70IRBuilder::createDIFunction(LLVMMetadataRef scope,
-                                                 const char *name,
-                                                 size_t nameLen,
-                                                 LLVMMetadataRef file,
-                                                 unsigned lineNo,
-                                                 LLVMMetadataRef type) {
+LLVMMetadataRef LLVM70IRBuilder::createDIFunction(
+    LLVMMetadataRef scope, const char *name, size_t nameLen,
+    const char *linkageName, size_t linkageNameLen, LLVMMetadataRef file,
+    unsigned lineNo, LLVMMetadataRef type) {
   return fnDIBuilderCreateFunction(
-      diBuilder, scope, name, nameLen, name, nameLen, file, lineNo, type,
+      diBuilder, scope, name, nameLen, linkageName, linkageNameLen, file,
+      lineNo, type,
       /*IsLocalToUnit=*/false, /*IsDefinition=*/true,
       /*ScopeLine=*/lineNo, LLVMDIFlagZero, /*IsOptimized=*/false);
 }
@@ -702,6 +798,91 @@ LLVMMetadataRef LLVM70IRBuilder::createDIBasicType(const char *name,
                                                    LLVMDWARFTypeEncoding enc) {
   return fnDIBuilderCreateBasicType(diBuilder, name, nameLen, sizeInBits, enc);
 }
+LLVMMetadataRef LLVM70IRBuilder::createDIPointerType(
+    LLVMMetadataRef pointeeTy, uint64_t sizeInBits, uint32_t alignInBits,
+    unsigned addressSpace, const char *name, size_t nameLen) {
+  return fnDIBuilderCreatePointerType(diBuilder, pointeeTy, sizeInBits,
+                                      alignInBits, addressSpace, name, nameLen);
+}
+LLVMMetadataRef LLVM70IRBuilder::createDIStructType(
+    LLVMMetadataRef scope, const char *name, size_t nameLen,
+    LLVMMetadataRef file, unsigned lineNo, uint64_t sizeInBits,
+    uint32_t alignInBits, LLVMMetadataRef *elements, unsigned numElements) {
+  return fnDIBuilderCreateStructType(
+      diBuilder, scope, name, nameLen, file, lineNo, sizeInBits, alignInBits,
+      LLVMDIFlagZero, /*DerivedFrom=*/nullptr, elements, numElements,
+      /*RunTimeLang=*/0, /*VTableHolder=*/nullptr, /*UniqueId=*/"", 0);
+}
+LLVMMetadataRef LLVM70IRBuilder::createDIUnionType(
+    LLVMMetadataRef scope, const char *name, size_t nameLen,
+    LLVMMetadataRef file, unsigned lineNo, uint64_t sizeInBits,
+    uint32_t alignInBits, LLVMMetadataRef *elements, unsigned numElements) {
+  return fnDIBuilderCreateUnionType(
+      diBuilder, scope, name, nameLen, file, lineNo, sizeInBits, alignInBits,
+      LLVMDIFlagZero, elements, numElements, /*RunTimeLang=*/0,
+      /*UniqueId=*/"", 0);
+}
+LLVMMetadataRef LLVM70IRBuilder::createDIArrayType(uint64_t sizeInBits,
+                                                   uint32_t alignInBits,
+                                                   LLVMMetadataRef elementTy,
+                                                   LLVMMetadataRef *subscripts,
+                                                   unsigned numSubscripts) {
+  return fnDIBuilderCreateArrayType(diBuilder, sizeInBits, alignInBits,
+                                    elementTy, subscripts, numSubscripts);
+}
+LLVMMetadataRef LLVM70IRBuilder::createDIMemberType(
+    LLVMMetadataRef scope, const char *name, size_t nameLen,
+    LLVMMetadataRef file, unsigned lineNo, uint64_t sizeInBits,
+    uint32_t alignInBits, uint64_t offsetInBits, LLVMDIFlags flags,
+    LLVMMetadataRef type) {
+  return fnDIBuilderCreateMemberType(diBuilder, scope, name, nameLen, file,
+                                     lineNo, sizeInBits, alignInBits,
+                                     offsetInBits, flags, type);
+}
+LLVMMetadataRef LLVM70IRBuilder::createDIVariantPart(
+    LLVMMetadataRef scope, const char *name, size_t nameLen,
+    LLVMMetadataRef file, unsigned lineNo, uint64_t sizeInBits,
+    uint32_t alignInBits, LLVMMetadataRef discriminator,
+    LLVMMetadataRef *elements, unsigned numElements) {
+  usedDIVariantPart = true;
+  // createVariantPart takes the element tuple itself, not a loose array.
+  LLVMMetadataRef tuple =
+      fnDIBuilderGetOrCreateArray(diBuilder, elements, numElements);
+  return fnCreateVariantPart(diBuilder, scope, {name, nameLen}, file, lineNo,
+                             sizeInBits, alignInBits, LLVMDIFlagZero,
+                             discriminator, {tuple}, {"", 0});
+}
+LLVMMetadataRef LLVM70IRBuilder::createDIVariantMemberType(
+    LLVMMetadataRef scope, const char *name, size_t nameLen,
+    LLVMMetadataRef file, unsigned lineNo, uint64_t sizeInBits,
+    uint32_t alignInBits, uint64_t offsetInBits, uint64_t discriminant,
+    unsigned discriminantBits, LLVMMetadataRef type) {
+  // The discriminant rides along as a constant, which is what ends up in
+  // DW_AT_discr_value.
+  LLVMValueRef discriminantValue =
+      fnConstInt(fnIntType(ctx, discriminantBits), discriminant,
+                 /*signExtend=*/0);
+  return fnCreateVariantMemberType(diBuilder, scope, {name, nameLen}, file,
+                                   lineNo, sizeInBits, alignInBits,
+                                   offsetInBits, discriminantValue,
+                                   LLVMDIFlagZero, type);
+}
+LLVMMetadataRef LLVM70IRBuilder::createDISubrange(int64_t lowerBound,
+                                                  int64_t count) {
+  return fnDIBuilderGetOrCreateSubrange(diBuilder, lowerBound, count);
+}
+LLVMMetadataRef LLVM70IRBuilder::createDIForwardDecl(
+    unsigned tag, const char *name, size_t nameLen, LLVMMetadataRef scope,
+    LLVMMetadataRef file, unsigned lineNo, uint64_t sizeInBits,
+    uint32_t alignInBits) {
+  return fnDIBuilderCreateReplaceableCompositeType(
+      diBuilder, tag, name, nameLen, scope, file, lineNo, /*RuntimeLang=*/0,
+      sizeInBits, alignInBits, LLVMDIFlagFwdDecl, /*UniqueIdentifier=*/"", 0);
+}
+void LLVM70IRBuilder::replaceMetadataAllUsesWith(LLVMMetadataRef temp,
+                                                 LLVMMetadataRef replacement) {
+  fnMetadataReplaceAllUsesWith(temp, replacement);
+}
 LLVMMetadataRef LLVM70IRBuilder::createDIAutoVariable(
     LLVMMetadataRef scope, const char *name, size_t nameLen,
     LLVMMetadataRef file, unsigned lineNo, LLVMMetadataRef type,
@@ -709,6 +890,13 @@ LLVMMetadataRef LLVM70IRBuilder::createDIAutoVariable(
   return fnDIBuilderCreateAutoVariable(diBuilder, scope, name, nameLen, file,
                                        lineNo, type, /*AlwaysPreserve=*/false,
                                        LLVMDIFlagZero, alignInBits);
+}
+LLVMMetadataRef LLVM70IRBuilder::createDIParameterVariable(
+    LLVMMetadataRef scope, const char *name, size_t nameLen, unsigned argNo,
+    LLVMMetadataRef file, unsigned lineNo, LLVMMetadataRef type) {
+  return fnDIBuilderCreateParameterVariable(
+      diBuilder, scope, name, nameLen, argNo, file, lineNo, type,
+      /*AlwaysPreserve=*/false, LLVMDIFlagZero);
 }
 LLVMMetadataRef LLVM70IRBuilder::createDIExpression(int64_t *ops, size_t count) {
   return fnDIBuilderCreateExpression(diBuilder, ops, count);

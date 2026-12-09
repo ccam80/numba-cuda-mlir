@@ -101,6 +101,62 @@ def restore_compile_arg_types():
     descriptor_mod._compile_arg_types.__dict__.update(state)
 
 
+def test_target_initialization_waits_for_concurrent_initialization():
+    class Context:
+        def __init__(self, started=None, release=None):
+            self.started = started
+            self.release = release
+            self.refresh_count = 0
+            self.registry_count = 0
+
+        def refresh(self):
+            self.refresh_count += 1
+            if self.started is not None:
+                self.started.set()
+                assert self.release.wait(timeout=10)
+
+        def install_registry(self, registry):
+            self.registry_count += 1
+
+    initialized = threading.Event()
+    release_initialization = threading.Event()
+    target = descriptor_mod.MLIRTarget("test_target_initialization")
+    typing_context = Context(initialized, release_initialization)
+    target_context = Context()
+    target._typingctx = typing_context
+    target._targetctx = target_context
+    errors = []
+    second_finished = threading.Event()
+
+    def ensure_initialized(finished=None):
+        try:
+            target.ensure_initialized()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            if finished is not None:
+                finished.set()
+
+    first = threading.Thread(target=ensure_initialized)
+    first.start()
+    assert initialized.wait(timeout=10)
+
+    second = threading.Thread(target=ensure_initialized, args=(second_finished,))
+    second.start()
+    assert not second_finished.wait(timeout=0.1)
+
+    release_initialization.set()
+    first.join(timeout=10)
+    second.join(timeout=10)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    assert typing_context.refresh_count == 1
+    assert target_context.refresh_count == 1
+    assert typing_context.registry_count == 1
+
+
 def test_arg_marshaller_exposes_launch_config_during_launch():
     dispatcher = _Dispatcher()
     launch_config = {
@@ -1344,6 +1400,7 @@ def test_launch_config_compatible_lookup_reuses_without_alias_growth():
     launch_key = descriptor_mod._launch_config_key(launch_config)
     compile_result = _CompileResult((types.int32,))
     dispatcher._launch_config_overloads[((types.int32,), launch_key)] = compile_result
+    dispatcher.disable_compile()
 
     with dispatcher._launch_config_lock:
         found = dispatcher._find_launch_config_overload_locked(
@@ -1493,7 +1550,7 @@ def test_launch_config_dispatcher_cache_retains_boundary_before_eviction():
 
 def test_retained_marshaller_reregisters_after_cache_eviction(monkeypatch):
     def launch_configuration(kernel_dispatcher, griddim, blockdim, stream, sharedmem, cluster):
-        return lambda *args: None
+        return lambda *args, **kwargs: None
 
     monkeypatch.setattr(descriptor_mod, "LaunchConfiguration", launch_configuration)
 
@@ -1507,7 +1564,11 @@ def test_retained_marshaller_reregisters_after_cache_eviction(monkeypatch):
     launch_key = descriptor_mod._launch_config_key(marshaller._launch_config)
     retained_kernel_dispatcher = marshaller._kernel_dispatcher
 
-    marshaller()
+    with pytest.warns(
+        descriptor_mod.NumbaPerformanceWarning,
+        match="Persistent disk cache is disabled for launch-config-specialized compiles",
+    ):
+        marshaller()
     assert dispatcher._launch_config_dispatchers[launch_key] is retained_kernel_dispatcher
 
     for block_size in range(2, descriptor_mod._LAUNCH_CONFIG_CACHE_SIZE + 2):
@@ -1529,7 +1590,7 @@ def test_retained_marshaller_reregisters_after_cache_eviction(monkeypatch):
 
 def test_retained_marshaller_does_not_reregister_after_recompile(monkeypatch):
     def launch_configuration(kernel_dispatcher, griddim, blockdim, stream, sharedmem, cluster):
-        return lambda *args: None
+        return lambda *args, **kwargs: None
 
     monkeypatch.setattr(descriptor_mod, "LaunchConfiguration", launch_configuration)
 
@@ -1543,7 +1604,11 @@ def test_retained_marshaller_does_not_reregister_after_recompile(monkeypatch):
     old_kernel_dispatcher = marshaller._kernel_dispatcher
 
     dispatcher.recompile()
-    marshaller()
+    with pytest.warns(
+        descriptor_mod.NumbaPerformanceWarning,
+        match="Persistent disk cache is disabled for launch-config-specialized compiles",
+    ):
+        marshaller()
     fresh_marshaller = dispatcher.configure(1, 32)
 
     assert old_kernel_dispatcher not in dispatcher._launch_config_dispatchers.values()
@@ -1802,6 +1867,12 @@ def test_inspection_keys_keep_generic_overload_shape():
     assert dispatcher.get_metadata(generic_sig) == {"ptx": "generic"}
     assert dispatcher.get_metadata(launch_keys[0]) == {"ptx": "launch"}
     assert dispatcher.get_metadata()[launch_keys[0]] == {"ptx": "launch"}
+
+    dispatcher.overloads[generic_sig].metadata["llvmir"] = "generic llvm"
+    launch_result.metadata["llvmir"] = "launch llvm"
+    llvm_ir = dispatcher.inspect_llvm()
+    assert llvm_ir[generic_sig] == "generic llvm"
+    assert llvm_ir[launch_keys[0]] == "launch llvm"
 
     missing_key = descriptor_mod.LaunchConfigInspectableKey(
         launch_sig,
@@ -3078,7 +3149,11 @@ def test_launch_config_specializes_same_signature_launches():
 
     out = np.zeros(1, dtype=np.int32)
 
-    kernel[1, 32](out)
+    with pytest.warns(
+        descriptor_mod.NumbaPerformanceWarning,
+        match="Persistent disk cache is disabled for launch-config-specialized compiles",
+    ):
+        kernel[1, 32](out)
     assert out[0] == 32
     misses_after_first_launch = sum(kernel._launch_config_cache_misses.values())
 
