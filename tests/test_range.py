@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from numba_cuda_mlir import cuda
+from numba_cuda_mlir.numba_cuda.types import float32
 import numpy as np
 import logging
 import pytest
+import re
 
 logging.basicConfig(level=logging.DEBUG)
 
@@ -114,6 +116,35 @@ def test_range_reuse():
     out = cuda.to_device(np.zeros(1, dtype=np.int64))
     compute[1, 1](out, 4)
     assert out.copy_to_host()[0] == 48
+
+
+def test_range_holding_loop_unrolls_past_100_trips():
+    def nested(x, res):
+        buf = cuda.local.array(105, np.float32)
+        for i in range(105):
+            buf[i] = x[i]
+        acc = np.float32(0.0)
+        for i in range(105):
+            for j in range(1):
+                acc += buf[i + j]
+        res[0] = acc
+
+    def flat(x, res):
+        buf = cuda.local.array(105, np.float32)
+        for i in range(105):
+            buf[i] = x[i]
+        acc = np.float32(0.0)
+        for i in range(105):
+            acc += buf[i]
+        res[0] = acc
+
+    def ptx_of(kernel):
+        ptx, _ = cuda.compile_ptx(kernel, (float32[::1], float32[::1]), cc=(8, 9))
+        name = re.search(r"\.entry\s+(\w+)\(", ptx).group(1)
+        return ptx.replace(name, "kernel")
+
+    # Once the outer loop unrolls, the one-trip inner loop adds no code.
+    assert ptx_of(nested) == ptx_of(flat)
 
 
 if __name__ == "__main__":
