@@ -104,6 +104,52 @@ def test_slice_axis0_offset_3d_per_block():
     np.testing.assert_array_equal(dst.copy_to_host(), src)
 
 
+@pytest.mark.parametrize(
+    "start,stop,step",
+    [
+        (-3, None, None),
+        (-7, -2, None),
+        (4, 50, None),
+        (-50, 3, None),
+        (5, 2, None),
+        (None, None, 2),
+        (1, 7, 3),
+        (None, None, -1),
+        (None, None, -2),
+        (5, 1, -1),
+        (5, 0, -3),
+        (-2, None, -1),
+    ],
+)
+def test_tuple_index_slice(start, stop, step):
+    omit_start, omit_stop, omit_step = start is None, stop is None, step is None
+
+    @cuda.jit
+    def kernel(src, row_out, col_out, sizes, runtime_start, runtime_stop, runtime_step):
+        start = None if omit_start else runtime_start
+        stop = None if omit_stop else runtime_stop
+        step = None if omit_step else runtime_step
+        row = src[1, start:stop:step]
+        col = src[start:stop:step, 2]
+        sizes[0] = row.size
+        sizes[1] = col.size
+        for i in range(row.size):
+            row_out[i] = row[i]
+        for i in range(col.size):
+            col_out[i] = col[i]
+
+    src = np.arange(6 * 8, dtype=np.float64).reshape(6, 8)
+    selection = slice(start, stop, step)
+    row_out = cuda.to_device(np.full(8, -1.0))
+    col_out = cuda.to_device(np.full(6, -1.0))
+    sizes = cuda.to_device(np.full(2, -1, dtype=np.int64))
+    kernel[1, 1](cuda.to_device(src), row_out, col_out, sizes, start or 0, stop or 0, step or 1)
+    row, col = src[1, selection], src[selection, 2]
+    np.testing.assert_array_equal(sizes.copy_to_host(), [row.size, col.size])
+    np.testing.assert_array_equal(row_out.copy_to_host()[: row.size], row)
+    np.testing.assert_array_equal(col_out.copy_to_host()[: col.size], col)
+
+
 if __name__ == "__main__":
     test_incomplete_slice(*INCOMPLETE_SLICE_CASES[0])
     test_slice_axis0_offset_2d(3)
