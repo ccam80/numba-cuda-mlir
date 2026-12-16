@@ -1664,7 +1664,6 @@ struct KernelDispatcher {
     // (raise/assert/bounds checks) when the kernel is compiled with debug=True.
     bool debug = false;
 
-    // Report the owned Python references to the cycle collector.
     int traverse(visitproc visit, void* arg) const {
         Py_VISIT(compile_func.get());
         Py_VISIT(ensure_context_func.get());

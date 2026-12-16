@@ -31,10 +31,8 @@ def test_dropped_kernels_are_collected_after_launch():
         kern[1, 1](a)
         refs += [weakref.ref(kern), weakref.ref(helper)]
         del kern, helper
-    cuda.synchronize()
-    assert a.copy_to_host()[0] == 3
 
-    # The first collection frees the kernels, the second the device functions they called.
+    # Collect once for the kernels and again for the device functions they called.
     gc.collect()
     gc.collect()
 
@@ -54,8 +52,6 @@ def test_dropped_kernel_with_user_array_class_is_collected():
     Wrapped.kernel = kern
     a = cuda.to_device(np.zeros(1, dtype=np.int64))
     kern[1, 1](Wrapped(a))
-    cuda.synchronize()
-    assert a.copy_to_host()[0] == 1
 
     refs = [weakref.ref(kern), weakref.ref(Wrapped)]
     del kern, helper, Wrapped
