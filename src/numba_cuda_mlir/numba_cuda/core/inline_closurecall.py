@@ -338,22 +338,14 @@ class InlineWorker:
         """
 
         # Always copy the callee IR, it gets mutated
-        def copy_ir(the_ir):
-            kernel_copy = the_ir.copy()
-            kernel_copy.blocks = {
-                block_label: copy.deepcopy(block) for block_label, block in the_ir.blocks.items()
-            }
-            return kernel_copy
-
-        callee_ir = copy_ir(callee_ir)
+        callee_ir_original = callee_ir
+        callee_ir = callee_ir.copy()
+        callee_ir.blocks = copy.deepcopy(callee_ir_original.blocks)
 
         # check that the contents of the callee IR is something that can be
         # inlined if a validator is present
         if self.validator is not None:
             self.validator(callee_ir)
-
-        # save an unmutated copy of the callee_ir to return
-        callee_ir_original = copy_ir(callee_ir)
         scope = block.scope
         instr = block.body[i]
         call_expr = instr.value
@@ -454,11 +446,17 @@ class InlineWorker:
         """Inlines the function in the caller_ir at statement index i of block
         `block`. If `arg_typs` is given and the InlineWorker instance was
         initialized with a typemap and calltypes then they will be appropriately
-        updated based on the arg_typs.
+        updated based on the arg_typs. It runs the untyped passes over `function`
+        once per compilation for each `arg_typs` and reuses the resulting IR at
+        later call sites.
         """
-        callee_ir = self.run_untyped_passes(function, arg_typs=arg_typs)
+        callee_irs = self.pipeline.inline_callee_irs
+        if (function, arg_typs) not in callee_irs:
+            callee_irs[function, arg_typs] = self.run_untyped_passes(function, arg_typs=arg_typs)
         freevars = function.__code__.co_freevars
-        return self.inline_ir(caller_ir, block, i, callee_ir, freevars, arg_typs=arg_typs)
+        return self.inline_ir(
+            caller_ir, block, i, callee_irs[function, arg_typs], freevars, arg_typs=arg_typs
+        )
 
     def type_callee(self, function, arg_typs):
         """Return the callee's IR in SSA form and its type inference results for ``arg_typs``."""
