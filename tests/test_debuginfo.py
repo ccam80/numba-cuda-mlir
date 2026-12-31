@@ -940,6 +940,24 @@ def test_mlir_poly_scalar_var_runtime_debug():
         assert out.copy_to_host()[0] == expected
 
 
+def test_debug_variable_assigned_in_pruned_branch():
+    """A local assigned in both branches is a debug variable when one branch is pruned."""
+
+    @cuda.jit(debug=True, opt=False)
+    def kernel(out, a):
+        if isinstance(a, float):
+            x = a + 1
+        else:
+            x = a * 2
+        out[0] = x
+
+    out = np.zeros(1, dtype=np.float64)
+    kernel[1, 1](out, 3)
+    assert out[0] == 6
+    (llvm_ir,) = kernel.inspect_llvm().values()
+    assert 'DILocalVariable(name: "x"' in llvm_ir
+
+
 def test_mlir_di_bitwise_result_int32():
     """Bitwise AND/OR/XOR on int32 operands must appear as int32 in DWARF."""
 
