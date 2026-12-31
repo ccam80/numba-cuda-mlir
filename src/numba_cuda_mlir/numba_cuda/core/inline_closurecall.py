@@ -469,11 +469,17 @@ class InlineWorker:
     def transform_inlinee(self, function, arg_typs=None):
         """Return ``function`` transformed by ``inlinee_transform``, or unchanged if there is none.
 
+        Transform ``function`` once per compilation for each ``arg_typs``.
         Return None if the transform needs ``arg_typs`` and none were given.
         """
         if self.inlinee_transform is None:
             return function
-        return self.inlinee_transform(function, self.targetoptions, arg_typs)
+        transformed = self.pipeline.transformed_inlinees
+        if (function, arg_typs) not in transformed:
+            transformed[function, arg_typs] = self.inlinee_transform(
+                function, self.targetoptions, arg_typs
+            )
+        return transformed[function, arg_typs]
 
     def run_untyped_passes(self, func, enable_ssa=False, arg_typs=None):
         """

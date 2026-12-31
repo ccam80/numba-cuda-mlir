@@ -284,6 +284,31 @@ def test_nested_inlined_callee_parameter_types_match_call():
     _assert_inlined_matches_called(kernel, np.float32(1.5))
 
 
+def test_nested_inlined_callee_call_sites_resolve_separately():
+    """Test that a nested callee reads its parameter's type correctly at every call site."""
+
+    @cuda.jit(device=True, inline=True)
+    def width(v):
+        return consteval(v.bitwidth)
+
+    def body(out, i, v):
+        out[i] = width(v)
+
+    inlined, called = _inlined_and_called(body)
+
+    @cuda.jit
+    def kernel(out, x, y):
+        inlined(out, 0, x)
+        inlined(out, 1, y)
+        called(out, 2, x)
+        called(out, 3, y)
+
+    out = np.zeros(4, dtype=np.int64)
+    kernel[1, 1](out, np.float32(1.5), np.float64(1.5))
+    np.testing.assert_array_equal(out[:2], out[2:])
+    assert out[0] != out[1]
+
+
 def test_inlined_callee_variable_changes_type_in_branch():
     """Test that an inlined callee can reuse a variable for another type in a branch."""
 
