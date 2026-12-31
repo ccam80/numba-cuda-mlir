@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import types as pytypes  # avoid confusion with numba.types
+import contextvars
 import copy
 import ctypes
 from numba_cuda_mlir.numba_cuda import HAS_NUMBA
@@ -243,6 +244,16 @@ def check_reduce_func(func_ir, func_var):
     return reduce_func
 
 
+# InlineInlinables sets this while it partially types a caller.
+inlinee_typer = contextvars.ContextVar("inlinee_typer", default=None)
+
+
+class InlineeNeedsArgTypes(Exception):
+    """Raised inside an inlinee's untyped run to ask the enclosing InlineInlinables
+    to type the call and inline the callee again. Never reaches the user.
+    """
+
+
 class InlineWorker:
     """A worker class for inlining, this is a more advanced version of
     `inline_closure_call` in that it permits inlining from function type, Numba
@@ -261,6 +272,8 @@ class InlineWorker:
         validator=callee_ir_validator,
         typemap=None,
         calltypes=None,
+        targetoptions=None,
+        inlinee_transform=None,
     ):
         """
         Instantiate a new InlineWorker, all arguments are optional though some
@@ -270,6 +283,8 @@ class InlineWorker:
         is a function taking Numba IR and validating it for use when inlining
         (this is optional and really to just provide better error messages about
         things which the inliner cannot handle like yield in closure).
+        inlinee_transform(function, targetoptions, argtypes) transforms each
+        function before it is inlined.
         """
 
         def check(arg, name):
@@ -298,6 +313,8 @@ class InlineWorker:
         self.pipeline = pipeline
         self.flags = flags
         self.validator = validator
+        self.targetoptions = targetoptions
+        self.inlinee_transform = inlinee_transform
         self.debug_print = _make_debug_print("InlineWorker")
 
         # check whether this inliner can also support typemap and calltypes
@@ -430,23 +447,49 @@ class InlineWorker:
         `block`. If `arg_typs` is given and the InlineWorker instance was
         initialized with a typemap and calltypes then they will be appropriately
         updated based on the arg_typs. It runs the untyped passes over `function`
-        once per compilation and reuses the resulting IR at later call sites.
+        once per compilation for each `arg_typs` and reuses the resulting IR at
+        later call sites.
         """
         callee_irs = self.pipeline.inline_callee_irs
-        if function not in callee_irs:
-            callee_irs[function] = self.run_untyped_passes(function)
+        if (function, arg_typs) not in callee_irs:
+            callee_irs[function, arg_typs] = self.run_untyped_passes(function, arg_typs=arg_typs)
         freevars = function.__code__.co_freevars
         return self.inline_ir(
-            caller_ir, block, i, callee_irs[function], freevars, arg_typs=arg_typs
+            caller_ir, block, i, callee_irs[function, arg_typs], freevars, arg_typs=arg_typs
         )
 
-    def run_untyped_passes(self, func, enable_ssa=False):
+    def type_callee(self, function, arg_typs):
+        """Return the callee's IR in SSA form and its type inference results for ``arg_typs``."""
+        from numba_cuda_mlir.numba_cuda.core.typed_passes import type_inference_stage
+
+        callee_ir = self.run_untyped_passes(function, enable_ssa=True, arg_typs=arg_typs)
+        typing = type_inference_stage(self.typingctx, self.targetctx, callee_ir, arg_typs, None)
+        return callee_ir, typing
+
+    def transform_inlinee(self, function, arg_typs=None):
+        """Return ``function`` transformed by ``inlinee_transform``, or unchanged if there is none.
+
+        Transform ``function`` once per compilation for each ``arg_typs``.
+        Return None if the transform needs ``arg_typs`` and none were given.
+        """
+        if self.inlinee_transform is None:
+            return function
+        transformed = self.pipeline.transformed_inlinees
+        if (function, arg_typs) not in transformed:
+            transformed[function, arg_typs] = self.inlinee_transform(
+                function, self.targetoptions, arg_typs
+            )
+        return transformed[function, arg_typs]
+
+    def run_untyped_passes(self, func, enable_ssa=False, arg_typs=None):
         """
         Run the compiler frontend's untyped passes over the given Python
         function, and return the function's canonical Numba IR.
 
         Disable SSA transformation by default, since the call site won't be in
         SSA form and self.inline_ir depends on this being the case.
+
+        Without ``arg_typs``, every argument is typed as pyobject.
         """
         from numba_cuda_mlir.numba_cuda.core.compiler import StateDict, _CompileStatus
         from numba_cuda_mlir.numba_cuda.core.untyped_passes import ExtractByteCode
@@ -458,7 +501,7 @@ class InlineWorker:
         state.targetctx = self.targetctx
         state.locals = self.locals
         state.pipeline = self.pipeline
-        state.flags = self.flags
+        state.flags = self.flags.copy()
         state.flags.enable_ssa = enable_ssa
 
         state.func_id = bytecode.FunctionIdentity.from_function(func)
@@ -468,12 +511,18 @@ class InlineWorker:
         state.type_annotation = None
         state.status = _CompileStatus(False)
         state.return_type = None
-        state.metadata = {}
+        state.metadata = {
+            "targetoptions": self.targetoptions,
+            "inlinee_transform": self.inlinee_transform,
+        }
 
         ExtractByteCode().run_pass(state)
-        # This is a lie, just need *some* args for the case where an obj mode
-        # with lift is needed
-        state.args = len(state.bc.func_id.pysig.parameters) * (types.pyobject,)
+        if arg_typs is not None:
+            state.args = tuple(arg_typs)
+        else:
+            # This is a lie, just need *some* args for the case where an obj mode
+            # with lift is needed
+            state.args = len(state.bc.func_id.pysig.parameters) * (types.pyobject,)
 
         pm = self._compiler_pipeline(state)
 

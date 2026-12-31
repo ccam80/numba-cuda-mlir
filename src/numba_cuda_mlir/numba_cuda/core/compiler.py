@@ -122,6 +122,8 @@ class CompilerBase:
         self.state.pipeline = self
         # InlineWorker.inline_function keeps each callee's untyped IR here for this compilation
         self.inline_callee_irs = {}
+        # InlineWorker.transform_inlinee keeps each transformed callee here for this compilation
+        self.transformed_inlinees = {}
 
         if call_conv is None:
             call_conv = CUDACallConv(self.state.targetctx)
