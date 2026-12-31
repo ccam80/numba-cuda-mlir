@@ -324,6 +324,8 @@ class InlineWorker:
         callee_ir_original = callee_ir
         callee_ir = callee_ir.copy()
         callee_ir.blocks = copy.deepcopy(callee_ir_original.blocks)
+        # Give each copy its own function id so that its variables get unique names
+        callee_ir.func_id = callee_ir.func_id.derive()
 
         # check that the contents of the callee IR is something that can be
         # inlined if a validator is present

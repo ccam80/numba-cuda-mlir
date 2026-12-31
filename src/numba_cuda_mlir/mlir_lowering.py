@@ -276,18 +276,12 @@ class MLIRLower(object):
                 if not isinstance(inst, numba_ir.Assign) or inst.target.name.startswith("$"):
                     continue
                 base_name = self._canonical_dbg_var_name(inst.target.name)
-                if base_name in poly_map:
+                numba_type = self.get_numba_type(inst.target.name)
+                if isinstance(numba_type, types.NoneType):
                     continue
-                names = inst.target.all_names
-                if len(names) <= 1:
-                    continue
-                for name in names:
-                    numba_type = self.get_numba_type(name)
-                    if isinstance(numba_type, types.NoneType):
-                        continue
-                    poly_map.setdefault(base_name, set()).add(
-                        mlir_debuginfo._strip_literal_type(numba_type)
-                    )
+                poly_map.setdefault(base_name, set()).add(
+                    mlir_debuginfo._strip_literal_type(numba_type)
+                )
 
         poly_types = {}
         for name, type_set in poly_map.items():
@@ -324,12 +318,14 @@ class MLIRLower(object):
 
         seen = set(self.fndesc.args)
         for var_name, numba_type in typemap.items():
-            if var_name in seen or var_name.startswith("$") or "." in var_name:
+            base_name = self._canonical_dbg_var_name(var_name)
+            # Skip temporaries and numba's "arg.<name>" entries for the arguments
+            if var_name.startswith(("$", "arg.")) or base_name in seen:
                 continue
-            seen.add(var_name)
+            seen.add(base_name)
             var_loc = self._find_var_def_line(var_name)
-            numba_type = self._poly_dbg_types.get(var_name, numba_type)
-            self._di_builder.add_local_variable(var_name, var_loc, numba_type)
+            numba_type = self._poly_dbg_types.get(base_name, numba_type)
+            self._di_builder.add_local_variable(base_name, var_loc, numba_type)
 
     def _return_loc(self):
         """Locate the first return statement, for diagnostics about the return type."""

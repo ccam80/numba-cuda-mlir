@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
+
 import numpy as np
-from numba_cuda_mlir import cuda
+from numba_cuda_mlir import cuda, types
 from numba_cuda_mlir.cuda import literal_unroll
 
 GLOBAL_SCALE = 2.0
@@ -92,3 +94,19 @@ def test_literal_unroll_in_inlined_callee():
     kernel[1, 1](out, inp)
     assert out[0] == callee.py_func(inp[0])
     assert out[1] == callee.py_func(inp[1])
+
+
+def test_inlined_copies_have_their_own_debug_variables():
+    @cuda.jit(device=True, inline="always")
+    def callee(x):
+        return x + 1
+
+    @cuda.jit(debug=True, opt=False)
+    def kernel(out, y):
+        out[0] = callee(1)
+        out[1] = callee(y)
+
+    sig = (types.float64[::1], types.float64)
+    kernel.compile(sig)
+    names = re.findall(r'DILocalVariable\(name: "(\w*_x)"', kernel.inspect_llvm(sig))
+    assert len(set(names)) == 2
