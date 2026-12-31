@@ -284,6 +284,31 @@ def test_nested_inlined_callee_parameter_types_match_call():
     _assert_inlined_matches_called(kernel, np.float32(1.5))
 
 
+def test_inlined_callee_variable_changes_type_in_branch():
+    """Test that an inlined callee can reuse a variable for another type in a branch."""
+
+    @cuda.jit(device=True, inline=True)
+    def width(v):
+        return consteval(v.bitwidth)
+
+    def body(out, i, values, v):
+        row = 0
+        if v > 0:
+            row = values[1]
+            out[i] = row[0] * width(v)
+        elif isinstance(v, float):
+            out[i] = row
+
+    inlined, called = _inlined_and_called(body)
+
+    @cuda.jit
+    def kernel(out, values, v):
+        inlined(out, 0, values, v)
+        called(out, 1, values, v)
+
+    _assert_inlined_matches_called(kernel, np.arange(4).reshape(2, 2), np.float32(1.5))
+
+
 def test_inlined_callee_literally_matches_call():
     """Test that literally() on a parameter gives the same result inlined and called."""
 

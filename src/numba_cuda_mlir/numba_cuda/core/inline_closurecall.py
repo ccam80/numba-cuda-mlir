@@ -495,7 +495,7 @@ class InlineWorker:
         state.targetctx = self.targetctx
         state.locals = self.locals
         state.pipeline = self.pipeline
-        state.flags = self.flags
+        state.flags = self.flags.copy()
         state.flags.enable_ssa = enable_ssa
 
         state.func_id = bytecode.FunctionIdentity.from_function(func)
